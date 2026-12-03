@@ -127,7 +127,7 @@ def run_process_restaurant_logic(
         if job_record.stage == "failed_all_retries":
             return {"status": "failed", "stage": "failed_all_retries", "job_id": job_record.id}
 
-        if effective_resume_stage is None and job_record.stage in ("details_done", "reviews_failed", "details_failed"):
+        if effective_resume_stage is None and job_record.stage in ("details_done", "processing_reviews", "reviews_failed", "details_failed"):
             effective_resume_stage = job_record.stage
 
     orchestrator = RestaurantPipelineOrchestrator(scraper_factory=get_active_scraper)
@@ -169,18 +169,30 @@ def run_process_restaurant_logic(
             next_retry = current_retry + 1
             countdown = 2**current_retry
             active_retry_stage = "processing_reviews" if fail_stage == "reviews_failed" else "processing_details"
+            updated = 1
             if job_record:
                 upd_qs = RestaurantJob.objects.filter(id=job_record.id, batch_id=batch_id).exclude(
                     stage__in=("completed", "failed_all_retries", "terminated")
                 )
                 if task_id:
                     upd_qs = upd_qs.filter(celery_task_id=task_id)
-                upd_qs.update(
+                updated = upd_qs.update(
                     stage=active_retry_stage,
                     retries_count=next_retry,
                     error_message=str(exc),
                     updated_at=timezone.now(),
                 )
+                if updated == 0:
+                    latest_job = RestaurantJob.objects.filter(id=job_record.id, batch_id=batch_id).first()
+                    return {
+                        "status": (
+                            latest_job.stage
+                            if latest_job and latest_job.stage in ("completed", "failed_all_retries", "terminated")
+                            else "superseded"
+                        ),
+                        "batch_id": batch_id,
+                        "job_id": job_record.id,
+                    }
 
             logger.warning(
                 "[CELERY_RETRY] Job %s (%s, phase=%s) failed; retry %d/%d in %ds: %s",
@@ -266,7 +278,6 @@ def run_fair_feeder_logic(jobs_limit: Optional[int] = None) -> Dict[str, Any]:
     started_batches: List[str] = []
     for q_batch in ScrapeBatch.objects.filter(
         status__in=["queued", "pending"],
-        extraction_task_id="",
         celery_task_id="",
     ).order_by("created_at"):
         user_filter = models.Q(user_id=q_batch.user_id) if q_batch.user_id else models.Q(user__isnull=True)

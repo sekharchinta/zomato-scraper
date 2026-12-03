@@ -15,7 +15,7 @@ import logging
 from typing import Any, Dict, List, Optional, Set
 
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 from rest_framework import generics, permissions, status
 from rest_framework.response import Response
@@ -256,12 +256,17 @@ class FailedJobsHandler:
             queue_name = self.queues[0] if self.queues else FairQueue.get_root_queue_name()
 
             broker_conn = get_celery_broker_connection()
+            global_cap = get_configured_max_queue_jobs(connection=conn)
             try:
                 current_queued = int(broker_conn.llen(queue_name))
-            except Exception:
-                current_queued = 0
-            global_cap = get_configured_max_queue_jobs(connection=conn)
-            remaining_cap = max(0, global_cap - current_queued)
+                remaining_cap = max(0, global_cap - current_queued)
+            except Exception as llen_err:
+                logger.warning(
+                    "[RECOVERY] Broker LLEN check failed for '%s'; skipping queue publications this run: %s",
+                    queue_name,
+                    llen_err,
+                )
+                remaining_cap = 0
             effective_requeue_cap = (
                 min(int(max_jobs), remaining_cap) if (max_jobs is not None and max_jobs > 0) else remaining_cap
             )
@@ -292,11 +297,11 @@ class FailedJobsHandler:
                         pass
 
                 if job_record.secondary_attempt_done:
-                    self.handle_final_failure_record(
+                    if self.handle_final_failure_record(
                         job_record,
                         error=job_record.error_message or f"Exhausted primary and secondary {MAX_JOB_RETRIES}-retry cycles",
-                    )
-                    fallback_saved_jobs.append(str(job_record.id))
+                    ):
+                        fallback_saved_jobs.append(str(job_record.id))
                     continue
 
                 if len(requeued_jobs) >= effective_requeue_cap:
@@ -420,10 +425,7 @@ class FailedJobsHandler:
                 except Exception:
                     pass
                 batch.refresh_from_db()
-            if remaining_failed == 0 and (
-                batch.status == "completed"
-                or (not str(batch.extraction_task_id or "").strip() and done >= batch.total_restaurants)
-            ):
+            if remaining_failed == 0 and batch.status == "completed":
                 return {
                     "status": "completed",
                     "requeued_count": 0,
@@ -431,6 +433,7 @@ class FailedJobsHandler:
                 }
             return {
                 "status": "pending_recovery",
+                "batch_status": batch.status,
                 "requeued_count": 0,
                 "remaining_failed_jobs": remaining_failed,
                 "fallback_saved_count": recovery_res["fallback_saved_count"],
@@ -467,20 +470,43 @@ class FailedJobsHandler:
             logger.error("[FAILED_JOBS] Error persisting fallback record: %s", db_err)
             raise
 
-    def handle_final_failure_record(self, job_record: RestaurantJob, error: str = "") -> None:
+    def handle_final_failure_record(self, job_record: RestaurantJob, error: str = "") -> bool:
         """Marks a job permanently failed (`failed_all_retries`), saves fallback record, and settles batch."""
-        batch = job_record.batch
-        if batch:
-            self.save_fallback_record(batch=batch, job_record=job_record, error=error)
+        now_ts = timezone.now()
+        with transaction.atomic():
+            locked_job = (
+                RestaurantJob.objects.select_for_update()
+                .select_related("batch")
+                .filter(pk=job_record.pk)
+                .first()
+            )
+            if not locked_job:
+                return False
+            if locked_job.stage in ("completed", "failed_all_retries", "terminated"):
+                return False
+            if locked_job.stage != job_record.stage:
+                return False
+            if (
+                job_record.celery_task_id
+                and locked_job.celery_task_id
+                and locked_job.celery_task_id != job_record.celery_task_id
+            ):
+                return False
 
-        job_record.stage = "failed_all_retries"
-        job_record.retries_count = max(int(job_record.retries_count or 0), MAX_JOB_RETRIES)
-        job_record.secondary_attempt_done = True
-        job_record.completed_at = job_record.completed_at or timezone.now()
-        job_record.error_message = error or job_record.error_message or f"Failed after {MAX_JOB_RETRIES} retries"
-        job_record.save(
-            update_fields=["stage", "retries_count", "secondary_attempt_done", "completed_at", "error_message", "updated_at"]
-        )
+            batch = locked_job.batch
+            if batch and batch.status == "terminated":
+                return False
+
+            locked_job.stage = "failed_all_retries"
+            locked_job.retries_count = max(int(locked_job.retries_count or 0), MAX_JOB_RETRIES)
+            locked_job.secondary_attempt_done = True
+            locked_job.completed_at = locked_job.completed_at or now_ts
+            locked_job.error_message = error or locked_job.error_message or f"Failed after {MAX_JOB_RETRIES} retries"
+            locked_job.save(
+                update_fields=["stage", "retries_count", "secondary_attempt_done", "completed_at", "error_message", "updated_at"]
+            )
+            if batch:
+                self.save_fallback_record(batch=batch, job_record=locked_job, error=locked_job.error_message)
 
         if batch:
             try:
@@ -504,6 +530,7 @@ class FailedJobsHandler:
                         pass
             except Exception as sync_err:
                 logger.warning("[FAILED_JOBS] Error syncing batch progress after final failure: %s", sync_err)
+        return True
 
 
 def handle_failed_jobs(queue_name: Optional[str] = None, batch_id: Optional[str] = None) -> Dict[str, Any]:

@@ -5,7 +5,8 @@ Batch History Listing, Termination, and Cancellation/Deletion DRF Views.
 
 import logging
 from django.db import models, transaction
-from rest_framework import generics, permissions
+from django.utils import timezone
+from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -13,7 +14,7 @@ from scraper_app.drf.permissions import IsBatchOwnerOrStaff
 from scraper_app.models import RestaurantJob, RestaurantRecord, ScrapeBatch
 from scraper_app.serializers.batch_serializers import CompletedBatchSerializer
 from scraper_app.views.base_views import BatchLookupMixin
-from scraper_app.views.producer_views import complete_or_terminate_batch_and_advance
+from scraper_app.views.producer_views import advance_next_queued_batch, complete_or_terminate_batch_and_advance
 
 logger = logging.getLogger("batch_lifecycle_views")
 
@@ -66,6 +67,44 @@ class TerminateBatchAPIView(BatchLookupMixin, APIView):
         city = req.city
         location = req.location
 
+        now_ts = timezone.now()
+        updated = (
+            ScrapeBatch.objects.filter(pk=req.pk)
+            .exclude(status__in=["terminated", "completed"])
+            .update(
+                status="terminated",
+                extraction_task_id="",
+                completed_at=req.completed_at or now_ts,
+                error_message="Process terminated by user.",
+                updated_at=now_ts,
+            )
+        )
+        req.refresh_from_db()
+        if updated == 0:
+            if req.status == "completed":
+                return Response(
+                    {
+                        "status": "error",
+                        "message": f"Batch {batch_id_str} is already completed and cannot be terminated.",
+                        "batch_id": batch_id_str,
+                        "batch_status": req.status,
+                        "city": city,
+                        "location": location,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            return Response(
+                {
+                    "status": "success",
+                    "message": f"Batch {batch_id_str} is already {req.status}.",
+                    "batch_id": batch_id_str,
+                    "batch_status": req.status,
+                    "city": city,
+                    "location": location,
+                    "next_batch": None,
+                }
+            )
+
         RestaurantJob.objects.filter(batch=req).exclude(stage="completed").update(stage="terminated")
 
         try:
@@ -81,11 +120,7 @@ class TerminateBatchAPIView(BatchLookupMixin, APIView):
         except Exception as q_err:
             logger.warning("Error cancelling queue jobs on terminate for batch %s: %s", batch_id_str, q_err)
 
-        next_batch = complete_or_terminate_batch_and_advance(
-            batch=req,
-            status="terminated",
-            error_message="Process terminated by user.",
-        )
+        next_batch = advance_next_queued_batch(req)
 
         next_batch_info = None
         if next_batch and next_batch.requestid != req.requestid:

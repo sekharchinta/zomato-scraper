@@ -179,7 +179,10 @@ class ReviewTaskExecuteAPIView(BatchLookupMixin, APIView):
 
         task = RestaurantReviewsTask()
         scraper = task.acquire_scraper()
-        job_record.refresh_from_db()
+        try:
+            job_record.refresh_from_db()
+        except RestaurantJob.DoesNotExist:
+            return Response({"status": "error", "message": f"Job {job_id} not found"}, status=status.HTTP_404_NOT_FOUND)
         clean_path = task.normalize_url_path(job_record.page_url)
         if job_record.stage in ("completed", "failed_all_retries", "terminated"):
             # Do not mutate settled jobs back into processing_reviews during ad-hoc review probes

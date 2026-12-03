@@ -298,8 +298,6 @@ def _execute_user_url_extraction(
                             sections = pages["current"].get("sections", {})
 
                         raw_res_list = sections.get("SECTION_SEARCH_RESULT") if isinstance(sections, dict) else None
-                        if isinstance(raw_res_list, list):
-                            html_fallback_ok = True
                         res_list = raw_res_list if isinstance(raw_res_list, list) else []
                         seen_batch_urls = set(RestaurantJob.objects.filter(batch=batch).values_list("page_url", flat=True))
                         for item in res_list:
@@ -322,6 +320,8 @@ def _execute_user_url_extraction(
                                 stage="pending",
                             )
                             total_discovered_urls += 1
+                        if isinstance(raw_res_list, list):
+                            html_fallback_ok = True
             except Exception as html_err:
                 logger.warning("[URL_EXTRACTOR] HTML preloaded fallback error: %s", html_err)
 
@@ -392,10 +392,16 @@ def _execute_user_url_extraction(
         logger.error("[URL_EXTRACTOR] Error extracting URLs for batch %s: %s", batch_id, exc)
         scraper.close()
         if mark_failed_on_error:
-            batch.status = "failed"
-            batch.extraction_task_id = ""
-            batch.error_message = f"URL extraction failed: {str(exc)}"
-            batch.save(update_fields=["status", "extraction_task_id", "error_message", "updated_at"])
+            now_ts = timezone.now()
+            ScrapeBatch.objects.filter(pk=batch.pk).exclude(
+                status__in=["terminated", "failed", "completed"]
+            ).update(
+                status="failed",
+                extraction_task_id="",
+                error_message=f"URL extraction failed: {str(exc)}",
+                updated_at=now_ts,
+            )
+            batch.refresh_from_db()
         raise exc
 
 
@@ -479,17 +485,13 @@ def _scrape_location_coordinates(
                     time.sleep(attempt * 0.5)
 
         if not resp or resp.status_code != 200:
-            if page == 1 and discovered_count == 0:
-                code = getattr(resp, "status_code", "unreachable")
-                raise _SearchUpstreamError(f"Search API returned {code} on page 1 for {loc_name}")
-            break
+            code = getattr(resp, "status_code", "unreachable")
+            raise _SearchUpstreamError(f"Search API returned {code} on page {page} for {loc_name}")
 
         try:
             data = resp.json()
         except Exception as json_err:
-            if page == 1 and discovered_count == 0:
-                raise _SearchUpstreamError(f"Invalid search JSON on page 1 for {loc_name}: {json_err}") from json_err
-            break
+            raise _SearchUpstreamError(f"Invalid search JSON on page {page} for {loc_name}: {json_err}") from json_err
 
         sections = data.get("sections", {})
         restaurants = sections.get("SECTION_SEARCH_RESULT", []) if isinstance(sections, dict) else []
@@ -628,9 +630,7 @@ class ExtractUrlsAPIView(BatchLookupMixin, APIView):
         batch = None
         req_id = data["resolved_request_id"]
         if req_id:
-            batch = self.resolve_batch(req_id)
-            if batch:
-                self.check_object_permissions(request, batch)
+            batch = self.get_authorized_batch(request, req_id)
 
         city = str(data.get("city") or (batch.city if batch else "")).strip()
         location_raw = data.get("location")

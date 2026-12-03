@@ -11,7 +11,7 @@ import logging
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from django.db import transaction
+from django.db import models, transaction
 from django.utils import timezone
 
 from config import Config
@@ -142,6 +142,7 @@ class BaseTask(ABC):
         stage: str,
         error_message: Optional[str] = None,
         exclude_stages: Optional[Tuple[str, ...]] = None,
+        expected_celery_task_id: Optional[str] = None,
         **extra_fields: Any,
     ) -> bool:
         now_ts = timezone.now()
@@ -151,14 +152,20 @@ class BaseTask(ABC):
         for field_name, value in extra_fields.items():
             updates[field_name] = value
 
-        if exclude_stages:
-            updated = (
-                RestaurantJob.objects.filter(pk=job_record.pk)
-                .exclude(stage__in=exclude_stages)
-                .update(**updates)
-            )
+        if exclude_stages or expected_celery_task_id:
+            qs = RestaurantJob.objects.filter(pk=job_record.pk)
+            if exclude_stages:
+                qs = qs.exclude(stage__in=exclude_stages)
+            if expected_celery_task_id:
+                qs = qs.filter(
+                    models.Q(celery_task_id=expected_celery_task_id) | models.Q(celery_task_id="")
+                )
+            updated = qs.update(**updates)
             if updated == 0:
-                job_record.refresh_from_db()
+                try:
+                    job_record.refresh_from_db()
+                except RestaurantJob.DoesNotExist:
+                    pass
                 return False
             for k, v in updates.items():
                 if k != "updated_at":
@@ -304,10 +311,12 @@ class RestaurantReviewsTask(BaseTask):
     ) -> Dict[str, Any]:
         from scraper_app.views import review_views
 
+        current_tid = self.get_current_celery_task_id()
         if not self.update_job_stage(
             job_record,
             "processing_reviews",
             exclude_stages=("completed", "failed_all_retries", "terminated"),
+            expected_celery_task_id=current_tid or None,
         ):
             return {"status": job_record.stage, "reviews": [], "skipped": True}
         reviews_list: List[Dict[str, Any]] = []
@@ -323,7 +332,13 @@ class RestaurantReviewsTask(BaseTask):
                     job_record=job_record,
                 )
             except Exception as rev_exc:
-                self.update_job_stage(job_record, "reviews_failed", error_message=str(rev_exc))
+                self.update_job_stage(
+                    job_record,
+                    "reviews_failed",
+                    error_message=str(rev_exc),
+                    exclude_stages=("completed", "failed_all_retries", "terminated"),
+                    expected_celery_task_id=current_tid or None,
+                )
                 raise
 
         return {"status": "success", "reviews": reviews_list}
@@ -388,14 +403,14 @@ class RestaurantPipelineOrchestrator(BaseTask):
         restaurant_details_raw: Optional[Dict[str, Any]] = None
         restaurant_id: Optional[int] = job_record.restaurant_id
 
-        should_skip_details = (resume_stage in ("reviews", "reviews_failed", "details_done")) and bool(restaurant_id)
+        should_skip_details = (resume_stage in ("reviews", "reviews_failed", "details_done", "processing_reviews")) and bool(restaurant_id)
         if should_skip_details:
             existing_rec = RestaurantRecord.objects.filter(requestid=batch, pageurl=clean_path).first()
             raw_payload = existing_rec.raw_data if existing_rec and isinstance(existing_rec.raw_data, dict) else {}
             cached_details = raw_payload.get("restaurant_details") or raw_payload.get("details")
             if isinstance(cached_details, dict) and cached_details:
                 restaurant_details_raw = cached_details
-            elif existing_rec is not None or resume_stage in ("reviews", "reviews_failed"):
+            elif existing_rec is not None or resume_stage in ("reviews", "reviews_failed", "processing_reviews"):
                 # Missing/empty cached details on existing record or review resume: re-fetch details to avoid empty metadata upsert
                 should_skip_details = False
 
@@ -436,6 +451,8 @@ class RestaurantPipelineOrchestrator(BaseTask):
             scraper=scraper,
             max_review_pages=max_review_pages,
         )
+        if reviews_res.get("skipped"):
+            return {"status": reviews_res.get("status", job_record.stage), "job_id": job_record.id, "skipped": True}
         if not self.verify_batch_active(batch, f"Before record upsert for {clean_path}"):
             self.update_job_stage(job_record, "terminated", exclude_stages=("completed",))
             return {"status": "terminated", "job_id": job_record.id}
@@ -486,17 +503,36 @@ class RestaurantPipelineOrchestrator(BaseTask):
                 self.update_job_stage(job_record, "terminated", exclude_stages=("completed",))
                 return {"status": "terminated", "job_id": job_record.id}
 
+            locked_job = (
+                RestaurantJob.objects.select_for_update()
+                .filter(pk=job_record.pk, batch=fresh_batch)
+                .first()
+            )
+            if (
+                not locked_job
+                or locked_job.stage in ("completed", "failed_all_retries", "terminated")
+                or (
+                    celery_task_id
+                    and locked_job.celery_task_id
+                    and locked_job.celery_task_id != celery_task_id
+                )
+            ):
+                outcome_status = (
+                    locked_job.stage
+                    if (locked_job and locked_job.stage in ("completed", "failed_all_retries", "terminated"))
+                    else "superseded"
+                )
+                return {"status": outcome_status, "job_id": job_record.id, "skipped": True}
+
+            locked_job.stage = "completed"
+            locked_job.completed_at = timezone.now()
+            locked_job.save(update_fields=["stage", "completed_at", "updated_at"])
+            job_record = locked_job
+
             restaurant_record = self.upsert_restaurant_record(
                 batch=fresh_batch,
                 clean_path=clean_path,
                 record_defaults=record_defaults,
-            )
-
-            self.update_job_stage(
-                job_record,
-                "completed",
-                exclude_stages=("terminated",),
-                completed_at=timezone.now(),
             )
         batch = self.sync_batch_progress(batch)
 

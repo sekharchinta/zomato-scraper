@@ -586,6 +586,11 @@ def start_queued_batch(queued_batch: Any) -> Dict[str, Any]:
     if not queued_batch:
         return {"status": "error", "message": "Batch is empty"}
 
+    resume_existing_count: Optional[int] = None
+    reserved_task_uuid: Optional[str] = None
+    batch_id_str = ""
+    extraction_queue = FairQueue.get_extraction_queue_name()
+
     with transaction.atomic():
         if isinstance(queued_batch, (str, uuid.UUID)):
             batch_obj = ScrapeBatch.objects.select_for_update().filter(requestid=queued_batch).first()
@@ -612,64 +617,70 @@ def start_queued_batch(queued_batch: Any) -> Dict[str, Any]:
                 "batch_id": str(queued_batch.requestid),
             }
 
+        batch_id_str = str(queued_batch.requestid)
         existing_jobs = RestaurantJob.objects.filter(batch=queued_batch)
         if existing_jobs.exists():
             queued_batch.status = "processing_restaurants"
             queued_batch.started_at = queued_batch.started_at or timezone.now()
             queued_batch.save(update_fields=["status", "started_at", "updated_at"])
-            push_res = push_urls_to_queue(str(queued_batch.requestid))
-            return {
-                "status": "success",
-                "message": f"Resumed {existing_jobs.count()} existing jobs for batch {queued_batch.requestid}",
-                "batch_id": str(queued_batch.requestid),
-                "enqueued_jobs": push_res.get("enqueued_jobs", 0),
-            }
+            resume_existing_count = existing_jobs.count()
+        else:
+            if queued_batch.extraction_task_id:
+                try:
+                    from celery.result import AsyncResult
+                    from zomato_scraper.celery import app as celery_app
 
-        batch_id_str = str(queued_batch.requestid)
-        extraction_queue = FairQueue.get_extraction_queue_name()
+                    broker_conn = get_celery_broker_connection()
+                    ext_q = FairQueue.resolve_queue(extraction_queue, broker_connection=broker_conn)
+                    for tid, msg_kwargs in ext_q.get_queued_messages(raise_on_error=True):
+                        if tid == queued_batch.extraction_task_id or str(msg_kwargs.get("batch_id") or "") == batch_id_str:
+                            return {
+                                "status": "success",
+                                "message": f"Batch {batch_id_str} already enqueued in '{extraction_queue}'",
+                                "batch_id": batch_id_str,
+                                "celery_task_id": queued_batch.extraction_task_id,
+                            }
 
-        if queued_batch.extraction_task_id:
-            try:
-                from celery.result import AsyncResult
-                from zomato_scraper.celery import app as celery_app
-
-                broker_conn = get_celery_broker_connection()
-                ext_q = FairQueue.resolve_queue(extraction_queue, broker_connection=broker_conn)
-                for tid, msg_kwargs in ext_q.get_queued_messages(raise_on_error=True):
-                    if tid == queued_batch.extraction_task_id or str(msg_kwargs.get("batch_id") or "") == batch_id_str:
+                    if AsyncResult(queued_batch.extraction_task_id, app=celery_app).state in ("STARTED", "RETRY"):
                         return {
                             "status": "success",
-                            "message": f"Batch {batch_id_str} already enqueued in '{extraction_queue}'",
+                            "message": f"Batch {batch_id_str} extraction task already active",
                             "batch_id": batch_id_str,
                             "celery_task_id": queued_batch.extraction_task_id,
                         }
-
-                if AsyncResult(queued_batch.extraction_task_id, app=celery_app).state in ("STARTED", "RETRY"):
+                except Exception as inspect_err:
+                    logger.warning(
+                        "[PRODUCER] Inspection failed for batch %s extraction_task_id=%s; deferring start: %s",
+                        batch_id_str,
+                        queued_batch.extraction_task_id,
+                        inspect_err,
+                    )
                     return {
-                        "status": "success",
-                        "message": f"Batch {batch_id_str} extraction task already active",
+                        "status": "retry",
+                        "message": f"Batch {batch_id_str} queue inspection failed; retrying later",
                         "batch_id": batch_id_str,
                         "celery_task_id": queued_batch.extraction_task_id,
                     }
-            except Exception as inspect_err:
-                logger.warning(
-                    "[PRODUCER] Inspection failed for batch %s extraction_task_id=%s; deferring start: %s",
-                    batch_id_str,
-                    queued_batch.extraction_task_id,
-                    inspect_err,
-                )
-                return {
-                    "status": "retry",
-                    "message": f"Batch {batch_id_str} queue inspection failed; retrying later",
-                    "batch_id": batch_id_str,
-                    "celery_task_id": queued_batch.extraction_task_id,
-                }
 
-        queued_batch.status = "processing_restaurants"
-        queued_batch.started_at = timezone.now()
+            reserved_task_uuid = str(uuid.uuid4())
+            queued_batch.status = "processing_restaurants"
+            queued_batch.started_at = timezone.now()
+            queued_batch.extraction_task_id = reserved_task_uuid
+            queued_batch.save(update_fields=["status", "started_at", "extraction_task_id", "updated_at"])
 
-        from scraper_app.tasks import extract_urls_task
+    # Publish/feed only after the batch transition above has committed
+    if resume_existing_count is not None:
+        push_res = push_urls_to_queue(batch_id_str)
+        return {
+            "status": "success",
+            "message": f"Resumed {resume_existing_count} existing jobs for batch {batch_id_str}",
+            "batch_id": batch_id_str,
+            "enqueued_jobs": push_res.get("enqueued_jobs", 0),
+        }
 
+    from scraper_app.tasks import extract_urls_task
+
+    try:
         async_res = extract_urls_task.apply_async(
             kwargs={
                 "batch_id": batch_id_str,
@@ -679,16 +690,34 @@ def start_queued_batch(queued_batch: Any) -> Dict[str, Any]:
                 "explicit_user_id": queued_batch.user_id,
                 "push_to_queue": False,
             },
+            task_id=reserved_task_uuid,
             queue=extraction_queue,
         )
-        queued_batch.extraction_task_id = str(async_res.id)
-        queued_batch.save(update_fields=["status", "started_at", "extraction_task_id", "updated_at"])
-        return {
-            "status": "success",
-            "message": f"Started queued batch for {queued_batch.city} ({queued_batch.location})",
-            "batch_id": batch_id_str,
-            "celery_task_id": queued_batch.extraction_task_id,
-        }
+    except Exception:
+        # Leave ambiguous transport failures with extraction_task_id intact for Beat retry inspection;
+        # only revert guaranteed local setup errors? Here let Beat/next inspect check reserved_task_uuid cleanly,
+        # restoring status='queued' so the batch remains eligible for retry.
+        ScrapeBatch.objects.filter(
+            pk=queued_batch.pk,
+            status="processing_restaurants",
+            extraction_task_id=reserved_task_uuid,
+        ).update(status="queued", updated_at=timezone.now())
+        raise
+
+    actual_task_id = str(getattr(async_res, "id", None) or reserved_task_uuid)
+    if actual_task_id != reserved_task_uuid:
+        ScrapeBatch.objects.filter(
+            pk=queued_batch.pk,
+            extraction_task_id=reserved_task_uuid,
+        ).update(extraction_task_id=actual_task_id, updated_at=timezone.now())
+        queued_batch.extraction_task_id = actual_task_id
+
+    return {
+        "status": "success",
+        "message": f"Started queued batch for {queued_batch.city} ({queued_batch.location})",
+        "batch_id": batch_id_str,
+        "celery_task_id": queued_batch.extraction_task_id,
+    }
 
 
 def complete_or_terminate_batch_and_advance(
@@ -729,7 +758,7 @@ def complete_or_terminate_batch_and_advance(
         if error_message:
             update_kwargs["error_message"] = error_message
 
-        exclude_statuses = ["terminated", "failed", "completed"] if status == "failed" else ["terminated"]
+        exclude_statuses = ["terminated", "failed", "completed"] if status == "failed" else ["terminated", "completed"]
         updated = (
             ScrapeBatch.objects.filter(pk=batch.pk)
             .exclude(status__in=exclude_statuses)
@@ -753,6 +782,11 @@ def complete_or_terminate_batch_and_advance(
         except Exception as cleanup_err:
             logger.warning("[PRODUCER] Notice while cleaning batch %s from 'zomato': %s", batch.requestid, cleanup_err)
 
+    return advance_next_queued_batch(batch)
+
+
+def advance_next_queued_batch(batch: ScrapeBatch) -> Optional[ScrapeBatch]:
+    """Starts the oldest queued/pending batch owned by the same user after batch settlement."""
     next_qs = ScrapeBatch.objects.filter(status__in=["queued", "pending"]).exclude(requestid=batch.requestid)
     if getattr(batch, "user_id", None):
         next_qs = next_qs.filter(user_id=batch.user_id)

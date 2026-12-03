@@ -32,6 +32,20 @@ FAIR_FEEDER_LOCK_KEY = "zomato:fair_feeder:lock"
 FAIR_FEEDER_CONFIG_LOCK_KEY = "zomato:fair_feeder:config_lock"
 FAIR_FEEDER_CURSOR_KEY = "zomato:fair_feeder:last_user"
 FAIR_FEEDER_MAX_JOBS_KEY = "zomato:fair_feeder:max_jobs"
+FAIR_FEEDER_MAX_JOBS_OWNER_KEY = "zomato:fair_feeder:max_jobs_owner"
+
+_ROLLBACK_MAX_JOBS_LUA = """
+if redis.call("GET", KEYS[2]) == ARGV[1] then
+    if ARGV[2] == "__DELETE__" then
+        redis.call("DEL", KEYS[1])
+    else
+        redis.call("SET", KEYS[1], ARGV[2])
+    end
+    redis.call("DEL", KEYS[2])
+    return 1
+end
+return 0
+"""
 FAIR_CURSOR_KEY = FAIR_FEEDER_CURSOR_KEY
 
 DEFAULT_FAIR_MAX_GLOBAL_QUEUED = 40
@@ -216,11 +230,14 @@ def set_configured_max_queue_jobs(max_jobs: Optional[int], connection: Optional[
             raise RuntimeError("Concurrent queue limit update in progress; retry shortly.")
 
         prev_redis_val = conn.get(FAIR_FEEDER_MAX_JOBS_KEY)
-        expected_val = None if max_jobs is None else str(target)
+        writer_token = str(uuid.uuid4())
+        pipe = conn.pipeline()
+        pipe.set(FAIR_FEEDER_MAX_JOBS_OWNER_KEY, writer_token)
         if max_jobs is None:
-            conn.delete(FAIR_FEEDER_MAX_JOBS_KEY)
+            pipe.delete(FAIR_FEEDER_MAX_JOBS_KEY)
         else:
-            conn.set(FAIR_FEEDER_MAX_JOBS_KEY, expected_val)
+            pipe.set(FAIR_FEEDER_MAX_JOBS_KEY, str(target))
+        pipe.execute()
         try:
             from django_celery_beat.models import PeriodicTask
 
@@ -236,13 +253,16 @@ def set_configured_max_queue_jobs(max_jobs: Optional[int], connection: Optional[
                 pt.kwargs = json.dumps(kw)
                 pt.save(update_fields=["kwargs", "date_changed"])
         except Exception:
-            # Conditional compensation: restore prev_redis_val only if our write was not superseded
-            current_decoded = _decode_redis_text(conn.get(FAIR_FEEDER_MAX_JOBS_KEY)) if conn.get(FAIR_FEEDER_MAX_JOBS_KEY) is not None else None
-            if current_decoded == expected_val:
-                if prev_redis_val is None:
-                    conn.delete(FAIR_FEEDER_MAX_JOBS_KEY)
-                else:
-                    conn.set(FAIR_FEEDER_MAX_JOBS_KEY, prev_redis_val)
+            # Atomic token-verified rollback so concurrent writers setting the same value are never clobbered
+            restore_arg = b"__DELETE__" if prev_redis_val is None else prev_redis_val
+            conn.eval(
+                _ROLLBACK_MAX_JOBS_LUA,
+                2,
+                FAIR_FEEDER_MAX_JOBS_KEY,
+                FAIR_FEEDER_MAX_JOBS_OWNER_KEY,
+                writer_token,
+                restore_arg,
+            )
             raise
     finally:
         if locked:
@@ -292,15 +312,14 @@ def _release_orphaned_pending_jobs(
     released_pairs: List[Tuple[int, str]] = []
     for job in stale_candidates:
         tid = str(job.celery_task_id or "").strip()
-        if not tid or tid in queued_ids:
+        if not tid:
             continue
-        if tid.startswith("claiming:"):
-            # Unfinished durable feeder claim whose publish failed or crashed before completion
-            released_pairs.append((job.id, tid))
+        lookup_tid = tid[len("claiming:") :] if tid.startswith("claiming:") else tid
+        if not lookup_tid or lookup_tid in queued_ids:
             continue
         if AsyncResult is not None and celery_app is not None:
             try:
-                if AsyncResult(tid, app=celery_app).state in ("STARTED", "RETRY"):
+                if AsyncResult(lookup_tid, app=celery_app).state in ("STARTED", "RETRY"):
                     continue
             except Exception:
                 # Skip uncertain result-backend lookups so active workers are never released prematurely
@@ -471,30 +490,57 @@ def feed_zomato_queue(
             if chosen_jobs:
                 RestaurantJob.objects.bulk_update(chosen_jobs, ["celery_task_id", "updated_at"], batch_size=500)
 
-        # Publish outside DB transaction rollback risk; promote matching claims or release un-published claims
+        # Publish outside DB transaction rollback risk; promote matching claims or release confirmed non-sent claims
         dispatched_entries: List[Tuple[RestaurantJob, str, str]] = []
-        published_ids: Set[int] = set()
+        rejected_claims: List[Tuple[int, str]] = []
         now_ts = timezone.now()
         try:
-            for job_record, task_uuid, claim_token in claimed_jobs:
+            for idx, (job_record, task_uuid, claim_token) in enumerate(claimed_jobs):
                 batch = job_record.batch
-                async_res = process_restaurant_task.apply_async(
-                    kwargs={
-                        "batch_id": str(batch.requestid),
-                        "job_record_id": job_record.id,
-                        "restaurant_url": job_record.page_url,
-                        "name": job_record.name,
-                        "city": batch.city,
-                        "location": batch.location,
-                        "max_review_pages": 10,
-                    },
-                    task_id=task_uuid,
-                    queue=root_name,
-                )
+                try:
+                    async_res = process_restaurant_task.apply_async(
+                        kwargs={
+                            "batch_id": str(batch.requestid),
+                            "job_record_id": job_record.id,
+                            "restaurant_url": job_record.page_url,
+                            "name": job_record.name,
+                            "city": batch.city,
+                            "location": batch.location,
+                            "max_review_pages": 10,
+                        },
+                        task_id=task_uuid,
+                        queue=root_name,
+                    )
+                except (ValueError, TypeError, ConnectionRefusedError):
+                    # Confirmed pre-send failure + unattempted subsequent claims can be safely cleared
+                    for unpub_job, _, unpub_claim in claimed_jobs[idx:]:
+                        rejected_claims.append((unpub_job.id, unpub_claim))
+                    raise
+                except Exception as pub_err:
+                    # Unknown outcome for current claim: clear only if broker confirms absent; clear subsequent unattempted claims
+                    try:
+                        broker_queued = {
+                            tid
+                            for tid, _ in FairQueue(root_name, broker_connection=broker_conn).get_queued_messages(
+                                raise_on_error=True
+                            )
+                            if tid
+                        }
+                        if task_uuid not in broker_queued:
+                            rejected_claims.append((job_record.id, claim_token))
+                    except Exception:
+                        logger.warning(
+                            "[FAIR_FEEDER] Uncertain publish outcome for job %d (claim=%s); retaining claim: %s",
+                            job_record.id,
+                            claim_token,
+                            pub_err,
+                        )
+                    for unpub_job, _, unpub_claim in claimed_jobs[idx + 1 :]:
+                        rejected_claims.append((unpub_job.id, unpub_claim))
+                    raise
                 promoted_id = str(getattr(async_res, "id", None) or task_uuid)
                 job_record.celery_task_id = promoted_id
                 job_record.updated_at = now_ts
-                published_ids.add(job_record.id)
                 dispatched_entries.append((job_record, claim_token, promoted_id))
         finally:
             for job_record, claim_token, promoted_id in dispatched_entries:
@@ -505,16 +551,15 @@ def feed_zomato_queue(
                     celery_task_id=promoted_id,
                     updated_at=now_ts,
                 )
-            for job_record, _, claim_token in claimed_jobs:
-                if job_record.id not in published_ids:
-                    RestaurantJob.objects.filter(
-                        id=job_record.id,
-                        celery_task_id=claim_token,
-                        stage="pending",
-                    ).update(
-                        celery_task_id="",
-                        updated_at=now_ts,
-                    )
+            for failed_job_id, failed_claim_token in rejected_claims:
+                RestaurantJob.objects.filter(
+                    id=failed_job_id,
+                    celery_task_id=failed_claim_token,
+                    stage="pending",
+                ).update(
+                    celery_task_id="",
+                    updated_at=now_ts,
+                )
 
         dispatched_jobs: List[RestaurantJob] = [entry[0] for entry in dispatched_entries]
 

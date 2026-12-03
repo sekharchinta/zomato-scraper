@@ -598,7 +598,7 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
         recover_pt.refresh_from_db()
         self.assertEqual(json.loads(recover_pt.kwargs)["jobs_limit"], 2)
 
-        for idx in range(3):
+        for idx in range(4):
             RestaurantJob.objects.create(
                 batch=batch,
                 name=f"Failed Rec {idx}",
@@ -606,9 +606,15 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
                 stage="details_failed",
                 retries_count=3,
             )
-        # While global queue is at 12/12, bounded recovery requeues 0 jobs; after draining queue, it caps at jobs_limit=2
+        # While global queue is at 12/12, bounded recovery requeues 0 jobs;
+        # at 11/12 with jobs_limit=2, it requeues 1 job (reaching 12/12); after draining, it caps at jobs_limit=2.
         rec_full = recover_failed_restaurant_jobs.apply(kwargs=json.loads(recover_pt.kwargs)).get()
         self.assertEqual(rec_full["requeued_count"], 0)
+        self.broker_conn.lpop("zomato")
+        self.assertEqual(self.broker_conn.llen("zomato"), 11)
+        rec_partial = recover_failed_restaurant_jobs.apply(kwargs=json.loads(recover_pt.kwargs)).get()
+        self.assertEqual(rec_partial["requeued_count"], 1)
+        self.assertEqual(self.broker_conn.llen("zomato"), 12)
         FairQueue.resolve_queue("zomato", broker_connection=self.broker_conn).empty()
         rec_res = recover_failed_restaurant_jobs.apply(kwargs=json.loads(recover_pt.kwargs)).get()
         self.assertEqual(rec_res["requeued_count"], 2)
@@ -1147,3 +1153,108 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
         self.assertIsNone(complete_or_terminate_batch_and_advance(batch, status="failed", error_message="boom"))
         batch.refresh_from_db()
         self.assertEqual(batch.status, "terminated")
+
+    def test_15_coderabbit_round3_hardening(self):
+        """Verifies Round 3 fixes: superseded retry guard, processing_reviews resume, completed terminate 409, extract 404, query ?db=."""
+        from rest_framework.test import APIClient
+        from scraper_app.tasks import run_process_restaurant_logic
+        from zomato_scraper.test_runner import _parse_redis_url_target
+
+        # 1. Superseded Celery retry skips calling retry_callback
+        batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Gachibowli",
+            status="processing_restaurants",
+            total_restaurants=2,
+        )
+        sup_job = RestaurantJob.objects.create(
+            batch=batch,
+            name="Superseded Bistro",
+            page_url="/hyd/superseded-bistro/info",
+            stage="processing_details",
+            celery_task_id="newer-task-id",
+        )
+        mock_retry_cb = MagicMock()
+        with patch("scraper_app.tasks.get_active_scraper", return_value=MagicMock()), \
+             patch(
+                 "scraper_app.views.base_task_views.RestaurantPipelineOrchestrator.execute",
+                 side_effect=lambda *args, **kwargs: (
+                     RestaurantJob.objects.filter(id=sup_job.id).update(celery_task_id="newer-task-id"),
+                     {"status": "failed"},
+                 )[1],
+             ):
+            sup_res = run_process_restaurant_logic(
+                batch_id=str(batch.requestid),
+                job_record_id=sup_job.id,
+                restaurant_url=sup_job.page_url,
+                task_id="stale-task-id",
+                current_retry=0,
+                max_retries=3,
+                retry_callback=mock_retry_cb,
+            )
+        self.assertEqual(sup_res["status"], "superseded")
+        mock_retry_cb.assert_not_called()
+
+        # 2. processing_reviews stage resumes reviews without refetching details when cached
+        rev_job = RestaurantJob.objects.create(
+            batch=batch,
+            restaurant_id=445566,
+            name="Resume Reviews Grill",
+            page_url="/hyd/resume-reviews-grill/info",
+            stage="processing_reviews",
+        )
+        RestaurantRecord.objects.create(
+            requestid=batch,
+            restaurant_id=445566,
+            name="Resume Reviews Grill",
+            pageurl=rev_job.page_url,
+            status="details_done",
+            raw_data={"restaurant_details": {"name": "Resume Reviews Grill", "res_id": 445566}},
+        )
+        with patch("scraper_app.tasks.get_active_scraper", return_value=MagicMock()), \
+             patch("scraper_app.views.restaurant_views.extract_restaurant_details") as mock_det, \
+             patch("scraper_app.views.review_views.extract_restaurant_reviews", return_value=[]):
+            rev_out = run_process_restaurant_logic(
+                batch_id=str(batch.requestid),
+                job_record_id=rev_job.id,
+                restaurant_url=rev_job.page_url,
+                name=rev_job.name,
+                city=batch.city,
+                location=batch.location,
+            )
+        self.assertEqual(rev_out["status"], "success")
+        mock_det.assert_not_called()
+
+        # 3. TerminateBatchAPIView rejects terminating an already-completed batch (409) without clobbering status
+        completed_batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Hitech City",
+            status="completed",
+            total_restaurants=1,
+            completed_jobs=1,
+            progress=100,
+        )
+        api_client = APIClient()
+        api_client.force_authenticate(user=self.user_a)
+        term_resp = api_client.post(f"/api/terminate-batch/{completed_batch.batch_id}/")
+        self.assertEqual(term_resp.status_code, 409)
+        completed_batch.refresh_from_db()
+        self.assertEqual(completed_batch.status, "completed")
+
+        # 4. ExtractUrlsAPIView returns 404 when explicit request_id does not exist
+        ext_resp = api_client.post(
+            "/api/extract-urls/",
+            data={"request_id": "00000000-0000-0000-0000-000000000999", "city": "Hyderabad"},
+            format="json",
+        )
+        self.assertEqual(ext_resp.status_code, 404)
+
+        # 5. Queued batch with total_restaurants=0 is not reported as completed by process_failed_jobs_for_batch
+        q_empty = ScrapeBatch.objects.create(user=self.user_a, city="Hyderabad", location="Miyapur", status="queued", total_restaurants=0)
+        q_rec = FailedJobsHandler(queues=["zomato"]).process_failed_jobs_for_batch(batch_id=str(q_empty.requestid))
+        self.assertEqual(q_rec["status"], "pending_recovery")
+
+        # 6. test_runner parses Redis ?db= query parameter precedence over path
+        self.assertEqual(_parse_redis_url_target("redis://127.0.0.1:6379/2?db=3")[:3], ("127.0.0.1", 6379, 3))

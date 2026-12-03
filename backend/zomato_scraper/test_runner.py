@@ -5,7 +5,7 @@ and isolates Redis & Celery test DBs without touching live Redis DBs.
 """
 
 import os
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from django.conf import settings
 from django.test.runner import DiscoverRunner
@@ -21,6 +21,9 @@ def _parse_redis_url_target(url: str):
     password = parsed.password if parsed.password is not None else getattr(settings, "REDIS_PASSWORD", None)
     path_db = (parsed.path or "").lstrip("/")
     db_num = int(path_db) if path_db.isdigit() else 0
+    query_db = parse_qs(parsed.query).get("db")
+    if query_db and str(query_db[-1]).strip().isdigit():
+        db_num = int(str(query_db[-1]).strip())
     return (host, port, db_num, password)
 
 
@@ -69,8 +72,8 @@ class PostgresSchemaTestRunner(DiscoverRunner):
             try:
                 conn = Redis(host=t_host, port=t_port, db=db_num, password=t_pass)
                 conn.flushdb()
-            except Exception:
-                pass
+            except Exception as exc:
+                raise RuntimeError(f"Failed to flush test Redis DB {db_num} on {t_host}:{t_port}: {exc}") from exc
 
     def setup_databases(self, **kwargs):
         self._flush_test_redis_db()
