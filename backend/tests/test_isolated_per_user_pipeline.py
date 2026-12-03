@@ -606,6 +606,10 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
                 stage="details_failed",
                 retries_count=3,
             )
+        # While global queue is at 12/12, bounded recovery requeues 0 jobs; after draining queue, it caps at jobs_limit=2
+        rec_full = recover_failed_restaurant_jobs.apply(kwargs=json.loads(recover_pt.kwargs)).get()
+        self.assertEqual(rec_full["requeued_count"], 0)
+        FairQueue.resolve_queue("zomato", broker_connection=self.broker_conn).empty()
         rec_res = recover_failed_restaurant_jobs.apply(kwargs=json.loads(recover_pt.kwargs)).get()
         self.assertEqual(rec_res["requeued_count"], 2)
         self.assertEqual(RestaurantJob.objects.filter(batch=batch, stage="details_failed").count(), 1)
@@ -987,7 +991,8 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
         # 5. ReviewTaskExecuteAPIView does not mutate completed job to processing_reviews
         api_client = APIClient()
         api_client.force_authenticate(user=self.user_a)
-        with patch("scraper_app.views.review_views.extract_restaurant_reviews", return_value=[]):
+        with patch("scraper_app.views.base_task_views.get_active_scraper", return_value=MagicMock()), \
+             patch("scraper_app.views.review_views.extract_restaurant_reviews", return_value=[]):
             probe_resp = api_client.post(f"/api/tasks/reviews/{job.id}/")
             self.assertEqual(probe_resp.status_code, 200)
         job.refresh_from_db()
@@ -1028,5 +1033,117 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
         batch.status = "terminated"
         batch.save(update_fields=["status"])
         self.assertIsNone(complete_or_terminate_batch_and_advance(batch, status="completed"))
+        batch.refresh_from_db()
+        self.assertEqual(batch.status, "terminated")
+
+    def test_14_coderabbit_round2_hardening(self):
+        """Verifies Round 2 atomicity, auth, mid-retry exclusion, empty-batch advance, and record status."""
+        from django.contrib import admin as django_admin
+        from django.contrib.messages import WARNING
+        from django.test import RequestFactory
+        from rest_framework.test import APIClient
+        from scraper_app.admin import ScrapeBatchAdmin
+        from scraper_app.tasks import run_process_restaurant_logic
+        from scraper_app.views.producer_views import complete_or_terminate_batch_and_advance
+
+        # 1. Batchless FailedJobsRequeueAPIView requires staff (403 for non-staff)
+        api_client = APIClient()
+        api_client.force_authenticate(user=self.user_a)
+        resp_forbidden = api_client.post("/api/failed-jobs/requeue/")
+        self.assertEqual(resp_forbidden.status_code, 403)
+
+        # 2. Failed-jobs recovery excludes mid-cycle retries (0 < retries_count < MAX_JOB_RETRIES)
+        batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Madhapur",
+            status="processing_restaurants",
+            total_restaurants=2,
+        )
+        mid_retry = RestaurantJob.objects.create(
+            batch=batch,
+            name="Mid Retry",
+            page_url="/hyd/mid-retry/info",
+            stage="details_failed",
+            retries_count=1,
+        )
+        handler = FailedJobsHandler(queues=["zomato"])
+        batch_rec_res = handler.process_failed_jobs_for_batch(batch_id=str(batch.requestid))
+        self.assertEqual(batch_rec_res["status"], "pending_recovery")
+        self.assertEqual(batch_rec_res["requeued_count"], 0)
+        mid_retry.refresh_from_db()
+        self.assertEqual(mid_retry.stage, "details_failed")
+        self.assertFalse(mid_retry.secondary_attempt_done)
+
+        # 3. Empty batch push_urls_to_queue completes and advances user's next queued batch
+        empty_batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Jubilee Hills",
+            status="processing_restaurants",
+            total_restaurants=0,
+        )
+        queued_next = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Gachibowli",
+            status="queued",
+        )
+        with patch("scraper_app.tasks.extract_urls_task.apply_async") as mock_ext_apply:
+            mock_ext_apply.return_value.id = "ext-next-task-id"
+            push_res = push_urls_to_queue(str(empty_batch.requestid), batch_id=str(empty_batch.requestid), user_id=self.user_a.id)
+        self.assertEqual(push_res["status"], "completed")
+        empty_batch.refresh_from_db()
+        queued_next.refresh_from_db()
+        self.assertEqual(empty_batch.status, "completed")
+        self.assertEqual(queued_next.status, "processing_restaurants")
+
+        # 4. Final upsert sets RestaurantRecord.status='completed' (replacing 'details_done')
+        done_job = RestaurantJob.objects.create(
+            batch=batch,
+            restaurant_id=556677,
+            name="Status Check Cafe",
+            page_url="/hyd/status-check-cafe/info",
+            stage="pending",
+        )
+        RestaurantRecord.objects.create(
+            requestid=batch,
+            restaurant_id=556677,
+            name="Status Check Cafe",
+            pageurl="/hyd/status-check-cafe/info",
+            status="details_done",
+            raw_data={"restaurant_details": {"name": "Status Check Cafe", "res_id": 556677}},
+        )
+        with patch("scraper_app.tasks.get_active_scraper", return_value=MagicMock()), \
+             patch("scraper_app.views.review_views.extract_restaurant_reviews", return_value=[]):
+            ok_res = run_process_restaurant_logic(
+                batch_id=str(batch.requestid),
+                job_record_id=done_job.id,
+                restaurant_url=done_job.page_url,
+                name=done_job.name,
+                city=batch.city,
+                location=batch.location,
+                resume_stage="details_done",
+            )
+        self.assertEqual(ok_res["status"], "success")
+        rec_after = RestaurantRecord.objects.get(requestid=batch, pageurl=done_job.page_url)
+        self.assertEqual(rec_after.status, "completed")
+
+        # 5. Admin action warns when recovery lock is busy
+        from django_celery_beat.models import PeriodicTask
+        from scraper_app.admin import ZomatoPeriodicTaskAdmin
+
+        admin_inst = ZomatoPeriodicTaskAdmin(PeriodicTask, django_admin.site)
+        req = RequestFactory().post("/admin/django_celery_beat/periodictask/")
+        req.user = User.objects.create_superuser(username="adm_r2", email="r2@test.com", password="p")
+        with patch("scraper_app.views.failed_jobs_views.FailedJobsHandler.process_failed_jobs", return_value={"status": "busy", "requeued_count": 0, "fallback_saved_count": 0}), \
+             patch.object(admin_inst, "message_user") as mock_msg:
+            admin_inst.recover_failed_now(req, PeriodicTask.objects.none())
+        self.assertEqual(mock_msg.call_args.args[2], WARNING)
+
+        # 6. Extraction terminal failure transition cannot overwrite already-terminated batch
+        batch.status = "terminated"
+        batch.save(update_fields=["status"])
+        self.assertIsNone(complete_or_terminate_batch_and_advance(batch, status="failed", error_message="boom"))
         batch.refresh_from_db()
         self.assertEqual(batch.status, "terminated")

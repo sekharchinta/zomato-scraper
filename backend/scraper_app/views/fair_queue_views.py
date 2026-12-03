@@ -12,6 +12,7 @@ Bounded Fair-Feeder Engine for the `'zomato'` Celery Redis queue:
 import base64
 import json
 import logging
+import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from django.conf import settings
@@ -28,6 +29,7 @@ from scraper_app.drf.permissions import IsSuperUser, is_staff_or_superuser
 logger = logging.getLogger("fair_queue")
 
 FAIR_FEEDER_LOCK_KEY = "zomato:fair_feeder:lock"
+FAIR_FEEDER_CONFIG_LOCK_KEY = "zomato:fair_feeder:config_lock"
 FAIR_FEEDER_CURSOR_KEY = "zomato:fair_feeder:last_user"
 FAIR_FEEDER_MAX_JOBS_KEY = "zomato:fair_feeder:max_jobs"
 FAIR_CURSOR_KEY = FAIR_FEEDER_CURSOR_KEY
@@ -203,31 +205,51 @@ def set_configured_max_queue_jobs(max_jobs: Optional[int], connection: Optional[
     default_cap = int(getattr(settings, "ZOMATO_FAIR_MAX_GLOBAL_QUEUED", DEFAULT_FAIR_MAX_GLOBAL_QUEUED))
     conn = connection or get_redis_connection()
     target = default_cap if max_jobs is None else max(MIN_MANUAL_QUEUE_JOBS, min(int(max_jobs), MAX_MANUAL_QUEUE_JOBS))
-    prev_redis_val = conn.get(FAIR_FEEDER_MAX_JOBS_KEY)
-    if max_jobs is None:
-        conn.delete(FAIR_FEEDER_MAX_JOBS_KEY)
-    else:
-        conn.set(FAIR_FEEDER_MAX_JOBS_KEY, str(target))
+    config_lock = conn.lock(FAIR_FEEDER_CONFIG_LOCK_KEY, timeout=10, blocking_timeout=2)
+    locked = False
     try:
-        from django_celery_beat.models import PeriodicTask
+        try:
+            locked = bool(config_lock.acquire(blocking=True))
+        except Exception:
+            locked = False
+        if not locked:
+            raise RuntimeError("Concurrent queue limit update in progress; retry shortly.")
 
-        pt = PeriodicTask.objects.filter(name="fair-feeder-every-1-minute").first()
-        if pt:
-            kw = json.loads(pt.kwargs or "{}")
-            if not isinstance(kw, dict):
-                kw = {}
-            if max_jobs is None:
-                kw.pop("jobs_limit", None)
-            else:
-                kw["jobs_limit"] = target
-            pt.kwargs = json.dumps(kw)
-            pt.save(update_fields=["kwargs", "date_changed"])
-    except Exception:
-        if prev_redis_val is None:
+        prev_redis_val = conn.get(FAIR_FEEDER_MAX_JOBS_KEY)
+        expected_val = None if max_jobs is None else str(target)
+        if max_jobs is None:
             conn.delete(FAIR_FEEDER_MAX_JOBS_KEY)
         else:
-            conn.set(FAIR_FEEDER_MAX_JOBS_KEY, prev_redis_val)
-        raise
+            conn.set(FAIR_FEEDER_MAX_JOBS_KEY, expected_val)
+        try:
+            from django_celery_beat.models import PeriodicTask
+
+            pt = PeriodicTask.objects.filter(name="fair-feeder-every-1-minute").first()
+            if pt:
+                kw = json.loads(pt.kwargs or "{}")
+                if not isinstance(kw, dict):
+                    kw = {}
+                if max_jobs is None:
+                    kw.pop("jobs_limit", None)
+                else:
+                    kw["jobs_limit"] = target
+                pt.kwargs = json.dumps(kw)
+                pt.save(update_fields=["kwargs", "date_changed"])
+        except Exception:
+            # Conditional compensation: restore prev_redis_val only if our write was not superseded
+            current_decoded = _decode_redis_text(conn.get(FAIR_FEEDER_MAX_JOBS_KEY)) if conn.get(FAIR_FEEDER_MAX_JOBS_KEY) is not None else None
+            if current_decoded == expected_val:
+                if prev_redis_val is None:
+                    conn.delete(FAIR_FEEDER_MAX_JOBS_KEY)
+                else:
+                    conn.set(FAIR_FEEDER_MAX_JOBS_KEY, prev_redis_val)
+            raise
+    finally:
+        if locked:
+            try:
+                config_lock.release()
+            except Exception:
+                pass
     return target
 
 
@@ -272,12 +294,17 @@ def _release_orphaned_pending_jobs(
         tid = str(job.celery_task_id or "").strip()
         if not tid or tid in queued_ids:
             continue
+        if tid.startswith("claiming:"):
+            # Unfinished durable feeder claim whose publish failed or crashed before completion
+            released_pairs.append((job.id, tid))
+            continue
         if AsyncResult is not None and celery_app is not None:
             try:
                 if AsyncResult(tid, app=celery_app).state in ("STARTED", "RETRY"):
                     continue
             except Exception:
-                pass
+                # Skip uncertain result-backend lookups so active workers are never released prematurely
+                continue
         released_pairs.append((job.id, tid))
 
     if not released_pairs:
@@ -432,12 +459,24 @@ def feed_zomato_queue(
                 if len(chosen_jobs) >= global_slots_left:
                     break
 
-            dispatched_jobs: List[RestaurantJob] = []
+            # Persist a durable claim token inside the row-locked transaction before publishing
+            claim_now = timezone.now()
+            claimed_jobs: List[Tuple[RestaurantJob, str, str]] = []
+            for job_record in chosen_jobs:
+                task_uuid = str(uuid.uuid4())
+                claim_token = f"claiming:{task_uuid}"
+                job_record.celery_task_id = claim_token
+                job_record.updated_at = claim_now
+                claimed_jobs.append((job_record, task_uuid, claim_token))
+            if chosen_jobs:
+                RestaurantJob.objects.bulk_update(chosen_jobs, ["celery_task_id", "updated_at"], batch_size=500)
 
-        # Publish outside DB transaction rollback risk; persist accepted task IDs in finally
+        # Publish outside DB transaction rollback risk; promote matching claims or release un-published claims
+        dispatched_entries: List[Tuple[RestaurantJob, str, str]] = []
+        published_ids: Set[int] = set()
         now_ts = timezone.now()
         try:
-            for job_record in chosen_jobs:
+            for job_record, task_uuid, claim_token in claimed_jobs:
                 batch = job_record.batch
                 async_res = process_restaurant_task.apply_async(
                     kwargs={
@@ -449,14 +488,35 @@ def feed_zomato_queue(
                         "location": batch.location,
                         "max_review_pages": 10,
                     },
+                    task_id=task_uuid,
                     queue=root_name,
                 )
-                job_record.celery_task_id = str(async_res.id)
+                promoted_id = str(getattr(async_res, "id", None) or task_uuid)
+                job_record.celery_task_id = promoted_id
                 job_record.updated_at = now_ts
-                dispatched_jobs.append(job_record)
+                published_ids.add(job_record.id)
+                dispatched_entries.append((job_record, claim_token, promoted_id))
         finally:
-            if dispatched_jobs:
-                RestaurantJob.objects.bulk_update(dispatched_jobs, ["celery_task_id", "updated_at"], batch_size=500)
+            for job_record, claim_token, promoted_id in dispatched_entries:
+                RestaurantJob.objects.filter(
+                    id=job_record.id,
+                    celery_task_id=claim_token,
+                ).update(
+                    celery_task_id=promoted_id,
+                    updated_at=now_ts,
+                )
+            for job_record, _, claim_token in claimed_jobs:
+                if job_record.id not in published_ids:
+                    RestaurantJob.objects.filter(
+                        id=job_record.id,
+                        celery_task_id=claim_token,
+                        stage="pending",
+                    ).update(
+                        celery_task_id="",
+                        updated_at=now_ts,
+                    )
+
+        dispatched_jobs: List[RestaurantJob] = [entry[0] for entry in dispatched_entries]
 
         last_fed_owner = getattr(dispatched_jobs[-1].batch, "user_id", None)
         conn.set(FAIR_FEEDER_CURSOR_KEY, _owner_token(last_fed_owner))

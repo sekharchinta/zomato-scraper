@@ -120,7 +120,7 @@ class BaseTask(ABC):
         if not batch:
             return None, None
 
-        job_record = RestaurantJob.objects.filter(id=job_record_id).first() if job_record_id else None
+        job_record = RestaurantJob.objects.filter(id=job_record_id, batch=batch).first() if job_record_id else None
         if not job_record and restaurant_url:
             job_record = RestaurantJob.objects.filter(batch=batch, page_url=restaurant_url).first()
         if not job_record:
@@ -141,8 +141,30 @@ class BaseTask(ABC):
         job_record: RestaurantJob,
         stage: str,
         error_message: Optional[str] = None,
+        exclude_stages: Optional[Tuple[str, ...]] = None,
         **extra_fields: Any,
-    ) -> None:
+    ) -> bool:
+        now_ts = timezone.now()
+        updates: Dict[str, Any] = {"stage": stage, "updated_at": now_ts}
+        if error_message is not None:
+            updates["error_message"] = error_message
+        for field_name, value in extra_fields.items():
+            updates[field_name] = value
+
+        if exclude_stages:
+            updated = (
+                RestaurantJob.objects.filter(pk=job_record.pk)
+                .exclude(stage__in=exclude_stages)
+                .update(**updates)
+            )
+            if updated == 0:
+                job_record.refresh_from_db()
+                return False
+            for k, v in updates.items():
+                if k != "updated_at":
+                    setattr(job_record, k, v)
+            return True
+
         update_cols = ["stage", "updated_at"]
         job_record.stage = stage
         if error_message is not None:
@@ -153,6 +175,7 @@ class BaseTask(ABC):
             if field_name not in update_cols:
                 update_cols.append(field_name)
         job_record.save(update_fields=update_cols)
+        return True
 
     @staticmethod
     def upsert_restaurant_record(
@@ -281,7 +304,12 @@ class RestaurantReviewsTask(BaseTask):
     ) -> Dict[str, Any]:
         from scraper_app.views import review_views
 
-        self.update_job_stage(job_record, "processing_reviews")
+        if not self.update_job_stage(
+            job_record,
+            "processing_reviews",
+            exclude_stages=("completed", "failed_all_retries", "terminated"),
+        ):
+            return {"status": job_record.stage, "reviews": [], "skipped": True}
         reviews_list: List[Dict[str, Any]] = []
 
         if restaurant_id and (max_review_pages is None or max_review_pages > 0):
@@ -345,7 +373,7 @@ class RestaurantPipelineOrchestrator(BaseTask):
             return {"status": "cancelled", "message": "Batch was deleted or cancelled."}
 
         if not self.verify_batch_active(batch, f"Pipeline execution for {restaurant_url}"):
-            self.update_job_stage(job_record, "terminated")
+            self.update_job_stage(job_record, "terminated", exclude_stages=("completed",))
             return {"status": "terminated", "job_id": job_record.id}
 
         update_cols = ["started_at", "updated_at"]
@@ -363,13 +391,13 @@ class RestaurantPipelineOrchestrator(BaseTask):
         should_skip_details = (resume_stage in ("reviews", "reviews_failed", "details_done")) and bool(restaurant_id)
         if should_skip_details:
             existing_rec = RestaurantRecord.objects.filter(requestid=batch, pageurl=clean_path).first()
-            cached_details = (
-                (existing_rec.raw_data or {}).get("restaurant_details")
-                if existing_rec and isinstance(existing_rec.raw_data, dict)
-                else None
-            )
+            raw_payload = existing_rec.raw_data if existing_rec and isinstance(existing_rec.raw_data, dict) else {}
+            cached_details = raw_payload.get("restaurant_details") or raw_payload.get("details")
             if isinstance(cached_details, dict) and cached_details:
                 restaurant_details_raw = cached_details
+            elif existing_rec is not None or resume_stage in ("reviews", "reviews_failed"):
+                # Missing/empty cached details on existing record or review resume: re-fetch details to avoid empty metadata upsert
+                should_skip_details = False
 
         if not should_skip_details:
             details_res = self.details_task.execute(
@@ -409,7 +437,7 @@ class RestaurantPipelineOrchestrator(BaseTask):
             max_review_pages=max_review_pages,
         )
         if not self.verify_batch_active(batch, f"Before record upsert for {clean_path}"):
-            self.update_job_stage(job_record, "terminated")
+            self.update_job_stage(job_record, "terminated", exclude_stages=("completed",))
             return {"status": "terminated", "job_id": job_record.id}
         reviews_list = reviews_res["reviews"]
 
@@ -437,6 +465,7 @@ class RestaurantPipelineOrchestrator(BaseTask):
             "name": final_doc_name,
             "city": city,
             "location": location,
+            "status": "completed",
             "address": delivery_doc.get("address", ""),
             "phone_number": delivery_doc.get("phone_numbers", ""),
             "timing": delivery_doc.get("timing", ""),
@@ -451,13 +480,24 @@ class RestaurantPipelineOrchestrator(BaseTask):
             "delivery_document": delivery_doc,
         }
 
-        restaurant_record = self.upsert_restaurant_record(
-            batch=batch,
-            clean_path=clean_path,
-            record_defaults=record_defaults,
-        )
+        with transaction.atomic():
+            fresh_batch = ScrapeBatch.objects.select_for_update().filter(pk=batch.pk).first()
+            if not fresh_batch or fresh_batch.status == "terminated":
+                self.update_job_stage(job_record, "terminated", exclude_stages=("completed",))
+                return {"status": "terminated", "job_id": job_record.id}
 
-        self.update_job_stage(job_record, "completed", completed_at=timezone.now())
+            restaurant_record = self.upsert_restaurant_record(
+                batch=fresh_batch,
+                clean_path=clean_path,
+                record_defaults=record_defaults,
+            )
+
+            self.update_job_stage(
+                job_record,
+                "completed",
+                exclude_stages=("terminated",),
+                completed_at=timezone.now(),
+            )
         batch = self.sync_batch_progress(batch)
 
         if self.post_completion_callback:

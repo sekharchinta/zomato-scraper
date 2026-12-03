@@ -524,6 +524,13 @@ class ZomatoPeriodicTaskAdmin(BasePeriodicTaskAdmin):
             except (TypeError, ValueError):
                 pass
         res = FailedJobsHandler().process_failed_jobs(max_jobs=limit)
+        if res.get("status") == "busy":
+            self.message_user(
+                request,
+                "Failed-job recovery is already running in another worker; skipped this run.",
+                messages.WARNING,
+            )
+            return
         self.message_user(
             request,
             f"Recovered {res.get('requeued_count', 0)} failed job(s) back to 'zomato' ({res.get('fallback_saved_count', 0)} finalized).",

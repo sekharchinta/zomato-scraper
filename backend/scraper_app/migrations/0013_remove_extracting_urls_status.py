@@ -6,7 +6,7 @@ from django.db import migrations, models
 def _reconcile_legacy_extracting_batches(apps, schema_editor):
     ScrapeBatch = apps.get_model("scraper_app", "ScrapeBatch")
     ScrapeBatch.objects.filter(status="extracting_urls").update(
-        status="processing_restaurants",
+        status="queued",
         extraction_task_id="",
     )
 

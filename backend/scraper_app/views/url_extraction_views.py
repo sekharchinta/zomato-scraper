@@ -282,7 +282,6 @@ def _execute_user_url_extraction(
                     timeout=10,
                 )
                 if html_resp.status_code == 200:
-                    html_fallback_ok = True
                     state = extract_zomato_preloaded_state(html_resp.text)
                     if state and isinstance(state, dict):
                         pages = state.get("pages", {})
@@ -298,7 +297,10 @@ def _execute_user_url_extraction(
                         if not sections and isinstance(pages.get("current"), dict):
                             sections = pages["current"].get("sections", {})
 
-                        res_list = sections.get("SECTION_SEARCH_RESULT", []) if isinstance(sections, dict) else []
+                        raw_res_list = sections.get("SECTION_SEARCH_RESULT") if isinstance(sections, dict) else None
+                        if isinstance(raw_res_list, list):
+                            html_fallback_ok = True
+                        res_list = raw_res_list if isinstance(raw_res_list, list) else []
                         seen_batch_urls = set(RestaurantJob.objects.filter(batch=batch).values_list("page_url", flat=True))
                         for item in res_list:
                             if not check_batch_active(batch.requestid, "URL extraction HTML fallback"):
@@ -335,11 +337,13 @@ def _execute_user_url_extraction(
             }
 
         persisted_count = RestaurantJob.objects.filter(batch=batch).count()
-        if persisted_count == 0 and upstream_errors and not html_fallback_ok:
-            raise RuntimeError(f"URL extraction upstream failed: {upstream_errors[0]}")
-
         batch.refresh_from_db()
         batch.total_restaurants = persisted_count
+        if upstream_errors and not html_fallback_ok:
+            # Preserve already-discovered jobs while surfacing partial/full upstream failure for retry
+            batch.save(update_fields=["total_restaurants", "updated_at"])
+            raise RuntimeError(f"URL extraction upstream failed: {upstream_errors[0]}")
+
         batch.extraction_task_id = ""
         batch.save(update_fields=["total_restaurants", "extraction_task_id", "updated_at"])
 
@@ -389,8 +393,9 @@ def _execute_user_url_extraction(
         scraper.close()
         if mark_failed_on_error:
             batch.status = "failed"
+            batch.extraction_task_id = ""
             batch.error_message = f"URL extraction failed: {str(exc)}"
-            batch.save(update_fields=["status", "error_message", "updated_at"])
+            batch.save(update_fields=["status", "extraction_task_id", "error_message", "updated_at"])
         raise exc
 
 
@@ -643,11 +648,12 @@ class ExtractUrlsAPIView(BatchLookupMixin, APIView):
                 status="processing_restaurants",
             )
 
-        is_all = _is_all_locations_value(location_raw, batch.city)
+        effective_location = location_raw if location_raw not in (None, "") else batch.location
+        is_all = _is_all_locations_value(effective_location, batch.city)
 
         locations_list = resolve_locations_list(
             city=batch.city,
-            location_raw=location_raw or batch.location,
+            location_raw=effective_location,
             is_all_locations=is_all,
             request_id=batch.requestid,
         )
@@ -673,7 +679,7 @@ class ExtractUrlsAPIView(BatchLookupMixin, APIView):
         result = extractor.run(
             city=batch.city,
             locations_list=locations_list,
-            location_raw=location_raw or batch.location,
+            location_raw=effective_location,
             location_title=batch.location,
             max_pages=data.get("max_pages"),
             push_to_queue=data.get("push_to_queue", False),

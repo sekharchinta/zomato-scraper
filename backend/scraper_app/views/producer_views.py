@@ -221,10 +221,7 @@ def push_urls_to_queue(
 
     if all_jobs_count == 0:
         batch.total_restaurants = 0
-        batch.status = "completed"
-        batch.progress = 100
-        batch.completed_at = timezone.now()
-        batch.save(update_fields=["status", "progress", "total_restaurants", "completed_at", "updated_at"])
+        batch.save(update_fields=["total_restaurants", "updated_at"])
         complete_or_terminate_batch_and_advance(batch, status="completed", delay_seconds=1.0)
         return {
             "status": "completed",
@@ -632,19 +629,20 @@ def start_queued_batch(queued_batch: Any) -> Dict[str, Any]:
         extraction_queue = FairQueue.get_extraction_queue_name()
 
         if queued_batch.extraction_task_id:
-            broker_conn = get_celery_broker_connection()
-            ext_q = FairQueue.resolve_queue(extraction_queue, broker_connection=broker_conn)
-            for tid, msg_kwargs in ext_q.get_queued_messages():
-                if tid == queued_batch.extraction_task_id or str(msg_kwargs.get("batch_id") or "") == batch_id_str:
-                    return {
-                        "status": "success",
-                        "message": f"Batch {batch_id_str} already enqueued in '{extraction_queue}'",
-                        "batch_id": batch_id_str,
-                        "celery_task_id": queued_batch.extraction_task_id,
-                    }
             try:
                 from celery.result import AsyncResult
                 from zomato_scraper.celery import app as celery_app
+
+                broker_conn = get_celery_broker_connection()
+                ext_q = FairQueue.resolve_queue(extraction_queue, broker_connection=broker_conn)
+                for tid, msg_kwargs in ext_q.get_queued_messages(raise_on_error=True):
+                    if tid == queued_batch.extraction_task_id or str(msg_kwargs.get("batch_id") or "") == batch_id_str:
+                        return {
+                            "status": "success",
+                            "message": f"Batch {batch_id_str} already enqueued in '{extraction_queue}'",
+                            "batch_id": batch_id_str,
+                            "celery_task_id": queued_batch.extraction_task_id,
+                        }
 
                 if AsyncResult(queued_batch.extraction_task_id, app=celery_app).state in ("STARTED", "RETRY"):
                     return {
@@ -653,8 +651,19 @@ def start_queued_batch(queued_batch: Any) -> Dict[str, Any]:
                         "batch_id": batch_id_str,
                         "celery_task_id": queued_batch.extraction_task_id,
                     }
-            except Exception:
-                pass
+            except Exception as inspect_err:
+                logger.warning(
+                    "[PRODUCER] Inspection failed for batch %s extraction_task_id=%s; deferring start: %s",
+                    batch_id_str,
+                    queued_batch.extraction_task_id,
+                    inspect_err,
+                )
+                return {
+                    "status": "retry",
+                    "message": f"Batch {batch_id_str} queue inspection failed; retrying later",
+                    "batch_id": batch_id_str,
+                    "celery_task_id": queued_batch.extraction_task_id,
+                }
 
         queued_batch.status = "processing_restaurants"
         queued_batch.started_at = timezone.now()
@@ -710,15 +719,25 @@ def complete_or_terminate_batch_and_advance(
         if updated == 0:
             return None
     else:
-        batch.refresh_from_db()
-        batch.status = status
+        update_kwargs: Dict[str, Any] = {
+            "status": status,
+            "completed_at": batch.completed_at or now_ts,
+            "updated_at": now_ts,
+        }
         if status in ("failed", "terminated"):
-            batch.extraction_task_id = ""
-        if not batch.completed_at:
-            batch.completed_at = now_ts
+            update_kwargs["extraction_task_id"] = ""
         if error_message:
-            batch.error_message = error_message
-        batch.save(update_fields=["status", "progress", "extraction_task_id", "completed_at", "error_message", "updated_at"])
+            update_kwargs["error_message"] = error_message
+
+        exclude_statuses = ["terminated", "failed", "completed"] if status == "failed" else ["terminated"]
+        updated = (
+            ScrapeBatch.objects.filter(pk=batch.pk)
+            .exclude(status__in=exclude_statuses)
+            .update(**update_kwargs)
+        )
+        batch.refresh_from_db()
+        if updated == 0:
+            return None
 
     if status in ("completed", "failed", "terminated"):
         try:

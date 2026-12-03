@@ -103,7 +103,7 @@ def run_process_restaurant_logic(
 
     if not check_batch_active(batch_id, f"process_restaurant_task:{restaurant_url}"):
         if job_record_id:
-            RestaurantJob.objects.filter(id=job_record_id).exclude(stage="completed").update(
+            RestaurantJob.objects.filter(id=job_record_id, batch_id=batch_id).exclude(stage="completed").update(
                 stage="terminated",
                 updated_at=timezone.now(),
             )
@@ -144,7 +144,11 @@ def run_process_restaurant_logic(
             resume_stage=effective_resume_stage,
         )
         if result.get("status") == "failed":
-            job_record = RestaurantJob.objects.select_related("batch").filter(id=job_record_id).first() if job_record_id else job_record
+            job_record = (
+                RestaurantJob.objects.select_related("batch").filter(id=job_record_id, batch_id=batch_id).first()
+                if job_record_id
+                else job_record
+            )
             err_msg = (job_record.error_message if job_record else "") or "Restaurant details extraction failed"
             raise RuntimeError(err_msg)
         return result
@@ -153,7 +157,7 @@ def run_process_restaurant_logic(
             return {"status": "terminated", "batch_id": batch_id, "job_id": job_record_id}
 
         if job_record_id:
-            job_record = RestaurantJob.objects.select_related("batch").filter(id=job_record_id).first()
+            job_record = RestaurantJob.objects.select_related("batch").filter(id=job_record_id, batch_id=batch_id).first()
 
         fail_stage = (
             "reviews_failed"
@@ -164,11 +168,19 @@ def run_process_restaurant_logic(
         if current_retry < max_retries:
             next_retry = current_retry + 1
             countdown = 2**current_retry
+            active_retry_stage = "processing_reviews" if fail_stage == "reviews_failed" else "processing_details"
             if job_record:
-                job_record.stage = fail_stage
-                job_record.retries_count = next_retry
-                job_record.error_message = str(exc)
-                job_record.save(update_fields=["stage", "retries_count", "error_message", "updated_at"])
+                upd_qs = RestaurantJob.objects.filter(id=job_record.id, batch_id=batch_id).exclude(
+                    stage__in=("completed", "failed_all_retries", "terminated")
+                )
+                if task_id:
+                    upd_qs = upd_qs.filter(celery_task_id=task_id)
+                upd_qs.update(
+                    stage=active_retry_stage,
+                    retries_count=next_retry,
+                    error_message=str(exc),
+                    updated_at=timezone.now(),
+                )
 
             logger.warning(
                 "[CELERY_RETRY] Job %s (%s, phase=%s) failed; retry %d/%d in %ds: %s",
@@ -182,7 +194,12 @@ def run_process_restaurant_logic(
             )
             if retry_callback is not None:
                 retry_callback(exc, countdown)
-            return {"status": "retry", "countdown": countdown, "stage": fail_stage, "error": str(exc), "job_id": job_record_id}
+            return {"status": "retry", "countdown": countdown, "stage": active_retry_stage, "error": str(exc), "job_id": job_record_id}
+
+        if job_record and job_record.stage in ("completed", "failed_all_retries", "terminated"):
+            return {"status": job_record.stage, "batch_id": batch_id, "job_id": job_record.id}
+        if job_record and task_id and job_record.celery_task_id and job_record.celery_task_id != task_id:
+            return {"status": "superseded", "batch_id": batch_id, "job_id": job_record.id}
 
         handler = FailedJobsHandler()
         if job_record and not job_record.secondary_attempt_done:

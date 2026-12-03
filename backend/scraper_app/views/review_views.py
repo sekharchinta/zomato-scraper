@@ -179,6 +179,7 @@ class ReviewTaskExecuteAPIView(BatchLookupMixin, APIView):
 
         task = RestaurantReviewsTask()
         scraper = task.acquire_scraper()
+        job_record.refresh_from_db()
         clean_path = task.normalize_url_path(job_record.page_url)
         if job_record.stage in ("completed", "failed_all_retries", "terminated"):
             # Do not mutate settled jobs back into processing_reviews during ad-hoc review probes
@@ -197,7 +198,8 @@ class ReviewTaskExecuteAPIView(BatchLookupMixin, APIView):
             restaurant_id=job_record.restaurant_id,
             scraper=scraper,
         )
-        return Response({"status": res["status"], "job_id": job_record.id, "reviews_count": len(res["reviews"])})
+        final_status = "success" if res.get("skipped") and res.get("status") == "completed" else res["status"]
+        return Response({"status": final_status, "job_id": job_record.id, "reviews_count": len(res["reviews"])})
 
 
 review_task_execute_api = ReviewTaskExecuteAPIView.as_view()

@@ -119,6 +119,7 @@ class TestPureCeleryWorkerPackage(unittest.TestCase):
                 "BACKEND_INTERNAL_URL": "http://backend:8000/",
                 "WORKER_INTERNAL_SECRET": "test-secret-123",
                 "WORKER_BACKEND_TIMEOUT": "120",
+                "WORKER_REQUIRE_TLS": "false",
             },
         ), patch("worker_app.tasks.requests.post", side_effect=_fake_post):
             res_ext = worker_tasks.extract_urls_task.apply(
@@ -167,7 +168,12 @@ class TestPureCeleryWorkerPackage(unittest.TestCase):
         resp_503.status_code = 503
         resp_503.json.return_value = {"status": "retry", "countdown": 7, "error": "Transient Zomato 429"}
 
-        with patch.dict("os.environ", {"WORKER_INTERNAL_SECRET": "test-secret-123"}), patch(
+        base_env = {
+            "BACKEND_INTERNAL_URL": "http://127.0.0.1:8000",
+            "WORKER_INTERNAL_SECRET": "test-secret-123",
+            "WORKER_REQUIRE_TLS": "false",
+        }
+        with patch.dict("os.environ", base_env), patch(
             "worker_app.tasks.requests.post", return_value=resp_503
         ):
             with self.assertRaises(_RetryTriggered):
@@ -181,7 +187,7 @@ class TestPureCeleryWorkerPackage(unittest.TestCase):
         self.assertEqual(fake_task.retry.call_args.kwargs["countdown"], 7)
 
         fake_task.retry.reset_mock()
-        with patch.dict("os.environ", {"WORKER_INTERNAL_SECRET": "test-secret-123"}), patch(
+        with patch.dict("os.environ", base_env), patch(
             "worker_app.tasks.requests.post", side_effect=requests.ConnectionError("connection reset")
         ):
             with self.assertRaises(_RetryTriggered):
@@ -198,7 +204,7 @@ class TestPureCeleryWorkerPackage(unittest.TestCase):
         resp_500 = MagicMock()
         resp_500.status_code = 500
         resp_500.json.return_value = {"status": "failed", "retry": False, "error": "Exhausted retries"}
-        with patch.dict("os.environ", {"WORKER_INTERNAL_SECRET": "test-secret-123"}), patch(
+        with patch.dict("os.environ", base_env), patch(
             "worker_app.tasks.requests.post", return_value=resp_500
         ):
             with self.assertRaises(RuntimeError) as ctx:

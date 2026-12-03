@@ -15,8 +15,9 @@ import logging
 from typing import Any, Dict, List, Optional, Set
 
 from django.conf import settings
+from django.db import models
 from django.utils import timezone
-from rest_framework import generics, permissions
+from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -153,9 +154,20 @@ class FailedJobsHandler:
             try:
                 res = AsyncResult(job_record.celery_task_id, app=celery_app)
                 if res.state == "FAILURE":
-                    job_record.stage = "reviews_failed" if job_record.stage == "processing_reviews" else "details_failed"
-                    job_record.error_message = str(res.result or job_record.error_message or "Celery task failed")
-                    job_record.save(update_fields=["stage", "error_message", "updated_at"])
+                    new_stage = "reviews_failed" if job_record.stage == "processing_reviews" else "details_failed"
+                    err_msg = str(res.result or job_record.error_message or "Celery task failed")
+                    updated = RestaurantJob.objects.filter(
+                        id=job_record.id,
+                        stage=job_record.stage,
+                        celery_task_id=job_record.celery_task_id,
+                    ).update(
+                        stage=new_stage,
+                        retries_count=MAX_JOB_RETRIES,
+                        error_message=err_msg,
+                        updated_at=timezone.now(),
+                    )
+                    if updated == 0:
+                        continue
             except Exception:
                 continue
 
@@ -171,11 +183,17 @@ class FailedJobsHandler:
         - If `secondary_attempt_done`: marks permanently failed (`failed_all_retries`) and saves fallback.
         """
         from scraper_app.tasks import process_restaurant_task
-        from scraper_app.views.fair_queue_views import get_configured_max_queue_jobs, get_redis_connection
+        from scraper_app.views.fair_queue_views import (
+            FAIR_FEEDER_LOCK_KEY,
+            get_configured_max_queue_jobs,
+            get_redis_connection,
+        )
 
         conn = get_redis_connection()
         lock = conn.lock("zomato:failed_recovery:lock", timeout=15, blocking_timeout=2)
         acquired = False
+        feeder_lock = None
+        feeder_locked = False
         try:
             try:
                 acquired = bool(lock.acquire(blocking=True))
@@ -190,12 +208,33 @@ class FailedJobsHandler:
                     "status": "busy",
                 }
 
+            feeder_lock = conn.lock(FAIR_FEEDER_LOCK_KEY, timeout=15, blocking_timeout=5)
+            try:
+                feeder_locked = bool(feeder_lock.acquire(blocking=True))
+            except Exception:
+                feeder_locked = False
+            if not feeder_locked:
+                return {
+                    "requeued_count": 0,
+                    "requeued_job_ids": [],
+                    "fallback_saved_count": 0,
+                    "fallback_saved_job_ids": [],
+                    "status": "busy",
+                }
+
             self._sync_orphaned_celery_failures(batch_id=batch_id)
             popped_ids = self._pop_from_failed_queue(batch_id=batch_id, max_jobs=max_jobs)
 
+            # Exclude mid-cycle Celery backoff retries (0 < retries_count < MAX_JOB_RETRIES);
+            # allow retries_count == 0 (manual/seeded failures), retries_count >= MAX_JOB_RETRIES, or terminal 'failed'.
+            retry_eligible_q = (
+                models.Q(retries_count=0)
+                | models.Q(retries_count__gte=MAX_JOB_RETRIES)
+                | models.Q(stage="failed")
+            )
             qs = (
                 RestaurantJob.objects.select_related("batch")
-                .filter(stage__in=RECOVERABLE_FAILED_STAGES)
+                .filter(retry_eligible_q, stage__in=RECOVERABLE_FAILED_STAGES)
                 .exclude(batch__status="terminated")
                 .order_by("id")
             )
@@ -206,7 +245,7 @@ class FailedJobsHandler:
             if popped_ids:
                 for j in (
                     RestaurantJob.objects.select_related("batch")
-                    .filter(id__in=popped_ids, stage__in=RECOVERABLE_FAILED_STAGES)
+                    .filter(retry_eligible_q, id__in=popped_ids, stage__in=RECOVERABLE_FAILED_STAGES)
                     .exclude(batch__status="terminated")
                 ):
                     jobs_by_id.setdefault(j.id, j)
@@ -222,9 +261,17 @@ class FailedJobsHandler:
             except Exception:
                 current_queued = 0
             global_cap = get_configured_max_queue_jobs(connection=conn)
+            remaining_cap = max(0, global_cap - current_queued)
             effective_requeue_cap = (
-                max_jobs if (max_jobs is not None and max_jobs > 0) else max(0, global_cap - current_queued)
+                min(int(max_jobs), remaining_cap) if (max_jobs is not None and max_jobs > 0) else remaining_cap
             )
+
+            try:
+                from celery.result import AsyncResult
+                from zomato_scraper.celery import app as celery_app
+            except Exception:
+                AsyncResult = None
+                celery_app = None
 
             for job_id in sorted(jobs_by_id.keys()):
                 if max_jobs is not None and max_jobs > 0 and (len(requeued_jobs) + len(fallback_saved_jobs)) >= max_jobs:
@@ -236,6 +283,13 @@ class FailedJobsHandler:
                 batch = job_record.batch
                 if not batch or batch.status == "terminated":
                     continue
+
+                if job_record.celery_task_id and AsyncResult is not None and celery_app is not None:
+                    try:
+                        if AsyncResult(job_record.celery_task_id, app=celery_app).state == "RETRY":
+                            continue
+                    except Exception:
+                        pass
 
                 if job_record.secondary_attempt_done:
                     self.handle_final_failure_record(
@@ -249,8 +303,10 @@ class FailedJobsHandler:
                     continue
 
                 orig_stage = job_record.stage
+                orig_retries = job_record.retries_count
                 resume_stage = "reviews_failed" if orig_stage == "reviews_failed" else "details_failed"
                 claimed = RestaurantJob.objects.filter(
+                    retry_eligible_q,
                     id=job_record.id,
                     stage__in=RECOVERABLE_FAILED_STAGES,
                     secondary_attempt_done=False,
@@ -280,6 +336,7 @@ class FailedJobsHandler:
                 except Exception:
                     RestaurantJob.objects.filter(id=job_record.id, stage="pending").update(
                         secondary_attempt_done=False,
+                        retries_count=orig_retries,
                         stage=orig_stage,
                         updated_at=timezone.now(),
                     )
@@ -306,6 +363,11 @@ class FailedJobsHandler:
                 "fallback_saved_job_ids": fallback_saved_jobs,
             }
         finally:
+            if feeder_locked and feeder_lock is not None:
+                try:
+                    feeder_lock.release()
+                except Exception:
+                    pass
             if acquired:
                 try:
                     lock.release()
@@ -328,12 +390,18 @@ class FailedJobsHandler:
             return {"status": "in_progress", "pending_jobs": pending_count, "requeued_count": 0}
 
         recovery_res = self.process_failed_jobs(batch_id=str(batch.requestid))
+        if recovery_res.get("status") == "busy":
+            return {"status": "busy", "requeued_count": 0, "fallback_saved_count": 0}
         if recovery_res["requeued_count"] == 0:
             batch.refresh_from_db()
             done = (
                 RestaurantJob.objects.filter(batch=batch, stage="completed").count()
                 + RestaurantJob.objects.filter(batch=batch, stage="failed_all_retries").count()
             )
+            remaining_failed = RestaurantJob.objects.filter(
+                batch=batch,
+                stage__in=RECOVERABLE_FAILED_STAGES,
+            ).count()
             if (
                 not str(batch.extraction_task_id or "").strip()
                 and batch.total_restaurants > 0
@@ -351,7 +419,22 @@ class FailedJobsHandler:
                     check_and_alert_batch_status(batch)
                 except Exception:
                     pass
-            return {"status": "completed", "requeued_count": 0, "fallback_saved_count": recovery_res["fallback_saved_count"]}
+                batch.refresh_from_db()
+            if remaining_failed == 0 and (
+                batch.status == "completed"
+                or (not str(batch.extraction_task_id or "").strip() and done >= batch.total_restaurants)
+            ):
+                return {
+                    "status": "completed",
+                    "requeued_count": 0,
+                    "fallback_saved_count": recovery_res["fallback_saved_count"],
+                }
+            return {
+                "status": "pending_recovery",
+                "requeued_count": 0,
+                "remaining_failed_jobs": remaining_failed,
+                "fallback_saved_count": recovery_res["fallback_saved_count"],
+            }
 
         return {
             "status": "requeued",
@@ -486,6 +569,12 @@ class FailedJobsRequeueAPIView(BatchLookupMixin, APIView):
                     "batch_recovery": batch_res,
                     "requeued_count": batch_res.get("requeued_count", 0),
                 }
+            )
+
+        if not is_staff_or_superuser(request.user):
+            return Response(
+                {"status": "error", "message": "Staff authorization required for global failed-job recovery."},
+                status=status.HTTP_403_FORBIDDEN,
             )
 
         reg_res = handler.process_failed_jobs()
