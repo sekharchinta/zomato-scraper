@@ -53,11 +53,6 @@ export function ProgressTracker({
       class: 'bg-emerald-950/80 text-emerald-300 border-2 border-emerald-500/50',
       dot: 'bg-emerald-400 animate-pulse',
     },
-    extracting_urls: {
-      text: 'DISCOVERING URLS',
-      class: 'bg-emerald-950/80 text-emerald-300 border-2 border-emerald-500/50',
-      dot: 'bg-emerald-400 animate-pulse',
-    },
     processing_restaurants: {
       text: 'PROCESSING RECORDS',
       class: 'bg-emerald-950/80 text-emerald-300 border-2 border-emerald-500/50',
@@ -91,7 +86,7 @@ export function ProgressTracker({
     dot: 'bg-emerald-400 animate-pulse',
   };
 
-  const isRunning = ['extracting_urls', 'processing_restaurants', 'fetching_details'].includes(
+  const isRunning = ['processing_restaurants', 'fetching_details'].includes(
     taskStatus
   );
 

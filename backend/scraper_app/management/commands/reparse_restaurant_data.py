@@ -9,7 +9,7 @@ import logging
 from django.core.management.base import BaseCommand
 from django.db import connection
 from scraper_app.models import RestaurantRecord
-from scraper_app.parsers.parser import build_delivery_document
+from scraper_app.views.parser_views import build_delivery_document
 
 logger = logging.getLogger("ReparseData")
 
@@ -29,9 +29,6 @@ def _reparse_single_record(record_id: int) -> bool:
             raw_details = rec.raw_data.get("restaurant_details") or rec.raw_data.get("details")
             raw_reviews = rec.raw_data.get("reviews")
 
-        if not raw_details and rec.details_data:
-            raw_details = {"page_data": {"sections": rec.details_data}}
-
         if not raw_details:
             return False
 
@@ -41,7 +38,6 @@ def _reparse_single_record(record_id: int) -> bool:
             restaurant_id=rec.restaurant_id,
             city=rec.city,
             location=rec.location,
-            location_key=rec.location_key,
         )
 
         if not doc:

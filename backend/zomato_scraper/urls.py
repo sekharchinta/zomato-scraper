@@ -1,5 +1,6 @@
 """
 URL Configuration for Zomato-Scraper.
+Wires modular DRF *_views.py modules while keeping all existing SPA & /api/... contracts intact.
 """
 
 from django.conf import settings
@@ -7,27 +8,55 @@ from django.contrib import admin
 from django.urls import include, path, re_path
 from django.views.static import serve
 
-from scraper_app.views import (
-    csrf_token_view,
-    react_app_view,
-    delete_batch_api,
-    export_csv_api,
-    get_collection_stats_api,
-    get_completed_batches_api,
-    get_schema_fields_api,
-    get_scrape_data_api,
-    scrape_status_api,
-    search_locations_api,
-    start_queued_batch_api,
-    start_scrape_api,
-    terminate_batch_api,
-    test_slack_alert_api,
+from scraper_app.views.alerts_views import TestSlackAlertAPIView
+from scraper_app.views.auth_views import (
+    CurrentUserAPIView,
+    GoogleAuthConfigAPIView,
+    GoogleAuthLoginAPIView,
+    LogoutAPIView,
 )
-from scraper_app.auth_views import (
-    google_auth_callback,
-    google_auth_config,
-    get_current_user,
-    logout_view,
+from scraper_app.views.batch_lifecycle_views import (
+    CompletedBatchesAPIView,
+    DeleteBatchAPIView,
+    TerminateBatchAPIView,
+)
+from scraper_app.views.csrf_views import CsrfTokenAPIView
+from scraper_app.views.export_views import ExportCsvAPIView
+from scraper_app.views.failed_jobs_views import (
+    FailedJobsRequeueAPIView,
+    FailedJobsStatusAPIView,
+)
+from scraper_app.views.fair_queue_views import FairQueueOverviewAPIView, QueueConfigAPIView
+from scraper_app.views.fetch_location_views import FetchLocationsAPIView
+from scraper_app.views.frontend_views import react_app_view
+from scraper_app.views.internal_worker_views import (
+    InternalExtractUrlsView,
+    InternalFairFeederView,
+    InternalProcessRestaurantView,
+    InternalRecoverFailedView,
+)
+from scraper_app.views.parser_views import ReparseBatchDataAPIView
+from scraper_app.views.producer_views import (
+    ProducerPushQueueAPIView,
+    StartQueuedBatchAPIView,
+)
+from scraper_app.views.restaurant_views import RestaurantTaskExecuteAPIView
+from scraper_app.views.review_views import ReviewTaskExecuteAPIView
+from scraper_app.views.schema_views import SchemaFieldsAPIView
+from scraper_app.views.scrape_data_views import ScrapeDataAPIView
+from scraper_app.views.scrape_status_views import (
+    BatchJobsListAPIView,
+    ScrapeStatusAPIView,
+)
+from scraper_app.views.search_locations_views import SearchLocationsAPIView
+from scraper_app.views.stats_views import CollectionStatsAPIView
+from scraper_app.views.url_extraction_views import (
+    ExtractUrlsAPIView,
+    StartScrapeAPIView,
+)
+from scraper_app.views.worker_manager_views import (
+    WorkerManagerAssignAPIView,
+    WorkerManagerStatusAPIView,
 )
 
 # Customize Admin Site Branding
@@ -39,32 +68,71 @@ urlpatterns = [
     # Main React Single Page Application (SPA)
     path("", react_app_view, name="react_app"),
 
-    # REST APIs
-    path("api/search-locations/", search_locations_api, name="api_search_locations"),
-    path("api/collection-stats/", get_collection_stats_api, name="api_collection_stats"),
-    path("api/get-schema-fields/", get_schema_fields_api, name="api_schema_fields"),
-    path("api/start-scrape/", start_scrape_api, name="api_start_scrape"),
-    path("api/scrape-status/<str:request_id>/", scrape_status_api, name="api_scrape_status"),
-    path("api/scrape-data/<str:request_id>/", get_scrape_data_api, name="api_scrape_data"),
-    path("api/delete-batch/<str:request_id>/", delete_batch_api, name="api_delete_batch"),
-    path("api/cancel-batch/<str:request_id>/", delete_batch_api, name="api_cancel_batch"),
-    path("api/terminate-batch/<str:request_id>/", terminate_batch_api, name="api_terminate_batch"),
-    path("api/start-queued-batch/<str:request_id>/", start_queued_batch_api, name="api_start_queued_batch"),
-    path("api/export-csv/<str:request_id>/", export_csv_api, name="api_export_csv"),
-    path("api/completed-batches/", get_completed_batches_api, name="api_completed_batches"),
-    path("api/test-slack-alert/", test_slack_alert_api, name="api_test_slack_alert"),
-    path("api/csrf/", csrf_token_view, name="api_csrf"),
+    # CSRF & Google OAuth 2.0 Authentication
+    path("api/csrf/", CsrfTokenAPIView.as_view(), name="api_csrf"),
+    path("api/auth/google/config/", GoogleAuthConfigAPIView.as_view(), name="api_google_auth_config"),
+    path("api/auth/google/", GoogleAuthLoginAPIView.as_view(), name="api_google_auth_callback"),
+    path("api/auth/me/", CurrentUserAPIView.as_view(), name="api_auth_me"),
+    path("api/auth/logout/", LogoutAPIView.as_view(), name="api_auth_logout"),
 
-    # Google OAuth 2.0 Authentication
-    path("api/auth/google/config/", google_auth_config, name="api_google_auth_config"),
-    path("api/auth/google/", google_auth_callback, name="api_google_auth_callback"),
-    path("api/auth/me/", get_current_user, name="api_auth_me"),
-    path("api/auth/logout/", logout_view, name="api_auth_logout"),
+    # Step 1 & 2: Location Search (scrape & store) + Fetch Stored Locations (for frontend)
+    path("api/search-locations/", SearchLocationsAPIView.as_view(), name="api_search_locations"),
+    path("api/locations/", FetchLocationsAPIView.as_view(), name="api_fetch_locations"),
+    path("api/locations/<str:request_id>/", FetchLocationsAPIView.as_view(), name="api_fetch_locations_by_request"),
+
+    # Step 3: URL Extraction -> Store Pending Jobs in PostgreSQL 'zomato_jobs'
+    path("api/start-scrape/", StartScrapeAPIView.as_view(), name="api_start_scrape"),
+    path("api/extract-urls/", ExtractUrlsAPIView.as_view(), name="api_extract_urls"),
+
+    # Step 4: Producer -> Push Pending DB Jobs into User Redis Queues
+    path("api/producer/push-queue/<str:request_id>/", ProducerPushQueueAPIView.as_view(), name="api_producer_push_queue"),
+    path("api/start-queued-batch/<str:request_id>/", StartQueuedBatchAPIView.as_view(), name="api_start_queued_batch"),
+
+    # Step 5: Worker Manager, Queue Engine, BaseTask Execution & Parsing
+    path("api/worker-manager/status/", WorkerManagerStatusAPIView.as_view(), name="api_worker_manager_status"),
+    path("api/worker-manager/assign/", WorkerManagerAssignAPIView.as_view(), name="api_worker_manager_assign"),
+    path("api/queues/status/", FairQueueOverviewAPIView.as_view(), name="api_fair_queue_status"),
+    path("api/queues/config/", QueueConfigAPIView.as_view(), name="api_fair_queue_config"),
+    path("api/tasks/restaurant/<int:job_id>/", RestaurantTaskExecuteAPIView.as_view(), name="api_task_restaurant_execute"),
+    path("api/tasks/reviews/<int:job_id>/", ReviewTaskExecuteAPIView.as_view(), name="api_task_reviews_execute"),
+    path("api/parser/reparse/<str:request_id>/", ReparseBatchDataAPIView.as_view(), name="api_parser_reparse"),
+
+    # Step 6: Failed Jobs Recovery -> Verify Statuses & Requeue
+    path("api/failed-jobs/", FailedJobsStatusAPIView.as_view(), name="api_failed_jobs_status"),
+    path("api/failed-jobs/requeue/", FailedJobsRequeueAPIView.as_view(), name="api_failed_jobs_requeue"),
+    path("api/failed-jobs/requeue/<str:request_id>/", FailedJobsRequeueAPIView.as_view(), name="api_failed_jobs_requeue_batch"),
+    path("api/failed-jobs/<str:request_id>/", FailedJobsStatusAPIView.as_view(), name="api_failed_jobs_status_batch"),
+
+    # Step 7: Worker Completion Verification, Progress, Data Preview & CSV Export
+    path("api/scrape-status/<str:request_id>/", ScrapeStatusAPIView.as_view(), name="api_scrape_status"),
+    path("api/batches/<str:request_id>/jobs/", BatchJobsListAPIView.as_view(), name="api_batch_jobs_list"),
+    path("api/scrape-data/<str:request_id>/", ScrapeDataAPIView.as_view(), name="api_scrape_data"),
+    path("api/export-csv/<str:request_id>/", ExportCsvAPIView.as_view(), name="api_export_csv"),
+
+    # Batch Lifecycle & History
+    path("api/completed-batches/", CompletedBatchesAPIView.as_view(), name="api_completed_batches"),
+    path("api/terminate-batch/<str:request_id>/", TerminateBatchAPIView.as_view(), name="api_terminate_batch"),
+    path("api/delete-batch/<str:request_id>/", DeleteBatchAPIView.as_view(), name="api_delete_batch"),
+    path("api/cancel-batch/<str:request_id>/", DeleteBatchAPIView.as_view(), name="api_cancel_batch"),
+
+    # Metadata & Operations
+    path("api/collection-stats/", CollectionStatsAPIView.as_view(), name="api_collection_stats"),
+    path("api/get-schema-fields/", SchemaFieldsAPIView.as_view(), name="api_schema_fields"),
+    path("api/test-slack-alert/", TestSlackAlertAPIView.as_view(), name="api_test_slack_alert"),
+
+    # Internal Worker Dispatch Endpoints (called exclusively by standalone Celery workers)
+    path("api/internal/worker/extract-urls/", InternalExtractUrlsView.as_view(), name="api_internal_worker_extract"),
+    path("api/internal/worker/process-restaurant/", InternalProcessRestaurantView.as_view(), name="api_internal_worker_restaurant"),
+    path("api/internal/worker/run-fair-feeder/", InternalFairFeederView.as_view(), name="api_internal_worker_feeder"),
+    path("api/internal/worker/recover-failed/", InternalRecoverFailedView.as_view(), name="api_internal_worker_recover"),
 
     # Direct static assets serving for compiled React bundle in production
-    re_path(r"^assets/(?P<path>.*)$", serve, {"document_root": getattr(settings, "FRONTEND_DIST_DIR", settings.ROOT_DIR / "frontend" / "dist") / "assets"}),
+    re_path(
+        r"^assets/(?P<path>.*)$",
+        serve,
+        {"document_root": getattr(settings, "FRONTEND_DIST_DIR", settings.ROOT_DIR / "frontend" / "dist") / "assets"},
+    ),
 
-    # Django Default Admin & RQ Monitoring
-    path("admin/django-rq/", include("django_rq.urls")),
+    # Django Default Admin
     path("admin/", admin.site.urls),
 ]

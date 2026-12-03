@@ -8,10 +8,16 @@ Provides clean, standard, 100% plain-text display without colors or decorative m
 """
 
 import json
-from django.contrib import admin
+from django import forms
+from django.contrib import admin, messages
+from django.utils import timezone
+from django_celery_beat.admin import (
+    PeriodicTaskAdmin as BasePeriodicTaskAdmin,
+    PeriodicTaskForm as BasePeriodicTaskForm,
+)
+from django_celery_beat.models import PeriodicTask, PeriodicTasks
 
 from scraper_app.models import LatLongData, RestaurantJob, RestaurantRecord, ScrapeBatch, UserProfile
-from scraper_app.views import get_batch_elapsed_seconds
 
 
 # Custom Admin Headers
@@ -70,7 +76,7 @@ class ScrapeBatchAdmin(admin.ModelAdmin):
         "completed_at_text",
     )
     list_filter = ("status", "city", "created_at")
-    search_fields = ("requestid", "city", "location", "location_key", "user__email", "user__username")
+    search_fields = ("requestid", "city", "location", "user__email", "user__username")
     readonly_fields = (
         "requestid",
         "created_at",
@@ -91,7 +97,7 @@ class ScrapeBatchAdmin(admin.ModelAdmin):
         }),
         ("Coordinates & Spatial Data", {
             "classes": ("collapse",),
-            "fields": ("latitude", "longitude", "location_key", "fields")
+            "fields": ("latitude", "longitude", "fields")
         }),
         ("Execution Timestamps", {
             "fields": ("created_at", "started_at", "completed_at", "updated_at", "error_message")
@@ -139,30 +145,17 @@ class ScrapeBatchAdmin(admin.ModelAdmin):
         return count
     saved_records.short_description = "Saved Records"
 
-    def duration(self, obj: ScrapeBatch) -> str:
-        secs = get_batch_elapsed_seconds(obj)
-        if secs <= 0:
-            return "-"
-        m, s = divmod(secs, 60)
-        h, m = divmod(m, 60)
-        if h > 0:
-            return f"{h}h {m}m {s}s"
-        if m > 0:
-            return f"{m}m {s}s"
-        return f"{s}s"
-    duration.short_description = "Duration"
-
     def created_at_text(self, obj: ScrapeBatch) -> str:
         if not obj.created_at:
             return "-"
-        return obj.created_at.strftime("%b %d, %H:%M")
+        return timezone.localtime(obj.created_at).strftime("%b %d, %H:%M")
     created_at_text.short_description = "Created"
     created_at_text.admin_order_field = "created_at"
 
     def completed_at_text(self, obj: ScrapeBatch) -> str:
         if not obj.completed_at:
             return "-"
-        return obj.completed_at.strftime("%b %d, %H:%M")
+        return timezone.localtime(obj.completed_at).strftime("%b %d, %H:%M")
     completed_at_text.short_description = "Completed"
     completed_at_text.admin_order_field = "completed_at"
 
@@ -202,7 +195,6 @@ class RestaurantRecordAdmin(admin.ModelAdmin):
         "created_at",
         "updated_at",
         "reviews_display",
-        "details_data_display",
         "delivery_document_display",
     )
     ordering = ("-scraped_at",)
@@ -210,7 +202,7 @@ class RestaurantRecordAdmin(admin.ModelAdmin):
 
     fieldsets = (
         ("Request & Batch Information", {
-            "fields": ("requestid", "status", "scraped_at", "location_key", "created_at", "updated_at")
+            "fields": ("requestid", "status", "scraped_at", "created_at", "updated_at")
         }),
         ("Restaurant Details", {
             "fields": ("name", "restaurant_id", "city", "location", "address", "phone_number")
@@ -222,11 +214,11 @@ class RestaurantRecordAdmin(admin.ModelAdmin):
             "fields": ("cuisines", "timing", "rating", "votes", "costof_two")
         }),
         ("Customer Reviews", {
-            "fields": ("total_reviews", "number_of_pages", "pages_scraped", "reviews_display")
+            "fields": ("total_reviews", "reviews_display")
         }),
-        ("Normalized Delivery & Raw Payloads", {
+        ("Normalized Delivery Payload", {
             "classes": ("collapse",),
-            "fields": ("delivery_document_display", "details_data_display")
+            "fields": ("delivery_document_display",)
         }),
     )
 
@@ -271,12 +263,6 @@ class RestaurantRecordAdmin(admin.ModelAdmin):
         return json.dumps(obj.delivery_document, indent=2, ensure_ascii=False)
     delivery_document_display.short_description = "Parsed Delivery Document"
 
-    def details_data_display(self, obj: RestaurantRecord) -> str:
-        if not obj.details_data:
-            return "No details recorded."
-        return json.dumps(obj.details_data, indent=2, ensure_ascii=False)
-    details_data_display.short_description = "Raw Details Data"
-
 
 # ==============================================================================
 # 3. INPUTS ADMIN (RestaurantJob: Input URL, Restaurant Name, Stage, and Retries)
@@ -318,7 +304,7 @@ class RestaurantJobAdmin(admin.ModelAdmin):
     def created_at_text(self, obj: RestaurantJob) -> str:
         if not obj.created_at:
             return "-"
-        return obj.created_at.strftime("%b %d, %H:%M")
+        return timezone.localtime(obj.created_at).strftime("%b %d, %H:%M")
     created_at_text.short_description = "Created"
     created_at_text.admin_order_field = "created_at"
 
@@ -371,7 +357,176 @@ class UserProfileAdmin(admin.ModelAdmin):
     def created_at_text(self, obj: UserProfile) -> str:
         if not obj.created_at:
             return "-"
-        return obj.created_at.strftime("%b %d, %Y %H:%M")
+        return timezone.localtime(obj.created_at).strftime("%b %d, %Y %H:%M")
     created_at_text.short_description = "Joined"
     created_at_text.admin_order_field = "created_at"
+
+
+# ==============================================================================
+# 5. PERIODIC TASKS ADMIN (Superuser-only per-task jobs_limit in django_celery_beat)
+# ==============================================================================
+class ZomatoPeriodicTaskForm(BasePeriodicTaskForm):
+    """Extends django-celery-beat's PeriodicTaskForm with a per-task `jobs_limit` field."""
+
+    jobs_limit = forms.IntegerField(
+        required=False,
+        min_value=1,
+        max_value=500,
+        label="Jobs Limit Per Run",
+        help_text=(
+            "Optional max jobs this scheduled task processes/pushes per run (1-500). "
+            "Stored automatically inside Keyword arguments (kwargs) as {\"jobs_limit\": N}. "
+            "Leave empty to use the task default (40 for fair-feeder; all for failed recovery)."
+        ),
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance and self.instance.pk and self.instance.kwargs:
+            try:
+                parsed = json.loads(self.instance.kwargs)
+                if isinstance(parsed, dict) and parsed.get("jobs_limit") is not None:
+                    self.fields["jobs_limit"].initial = parsed["jobs_limit"]
+            except (TypeError, ValueError):
+                pass
+
+    def clean(self):
+        cleaned_data = super().clean()
+        raw_kwargs = cleaned_data.get("kwargs") or "{}"
+        try:
+            kw = json.loads(raw_kwargs)
+        except (TypeError, ValueError):
+            return cleaned_data
+
+        if not isinstance(kw, dict):
+            return cleaned_data
+
+        jobs_limit = cleaned_data.get("jobs_limit")
+        if jobs_limit is not None:
+            kw["jobs_limit"] = int(jobs_limit)
+        elif "jobs_limit" in self.changed_data:
+            kw.pop("jobs_limit", None)
+
+        cleaned_data["kwargs"] = json.dumps(kw)
+        return cleaned_data
+
+
+try:
+    admin.site.unregister(PeriodicTask)
+except admin.sites.NotRegistered:
+    pass
+
+
+@admin.register(PeriodicTask)
+class ZomatoPeriodicTaskAdmin(BasePeriodicTaskAdmin):
+    """Superuser-only PeriodicTask admin with inline `Jobs Limit Per Run` per task."""
+
+    form = ZomatoPeriodicTaskForm
+    list_display = (
+        "name",
+        "enabled",
+        "jobs_limit_display",
+        "scheduler",
+        "interval",
+        "start_time",
+        "last_run_at",
+        "one_off",
+    )
+    actions = (
+        "enable_tasks",
+        "disable_tasks",
+        "toggle_tasks",
+        "run_tasks",
+        "push_queue_now",
+        "recover_failed_now",
+    )
+    fieldsets = (
+        (
+            None,
+            {
+                "fields": ("name", "regtask", "task", "jobs_limit", "enabled", "description"),
+                "classes": ("extrapretty", "wide"),
+            },
+        ),
+        *BasePeriodicTaskAdmin.fieldsets[1:],
+    )
+
+    def _is_superuser(self, request) -> bool:
+        return bool(getattr(request, "user", None) and request.user.is_authenticated and request.user.is_superuser)
+
+    def has_module_permission(self, request) -> bool:
+        return self._is_superuser(request)
+
+    def has_view_permission(self, request, obj=None) -> bool:
+        return self._is_superuser(request)
+
+    def has_change_permission(self, request, obj=None) -> bool:
+        return self._is_superuser(request)
+
+    def has_add_permission(self, request) -> bool:
+        return self._is_superuser(request)
+
+    def has_delete_permission(self, request, obj=None) -> bool:
+        return self._is_superuser(request)
+
+    def jobs_limit_display(self, obj: PeriodicTask) -> str:
+        try:
+            kw = json.loads(obj.kwargs or "{}")
+            if isinstance(kw, dict) and kw.get("jobs_limit") is not None:
+                return str(kw["jobs_limit"])
+        except (TypeError, ValueError):
+            pass
+        if obj.name == "fair-feeder-every-1-minute":
+            return "40 (default)"
+        if obj.name == "recover-failed-jobs-every-5-minutes":
+            return "All (default)"
+        return "-"
+    jobs_limit_display.short_description = "Jobs Limit"
+
+    def save_model(self, request, obj: PeriodicTask, form, change) -> None:
+        super().save_model(request, obj, form, change)
+        PeriodicTasks.update_changed()
+        if obj.name == "fair-feeder-every-1-minute":
+            from scraper_app.views.fair_queue_views import set_configured_max_queue_jobs
+
+            limit_val = None
+            try:
+                kw = json.loads(obj.kwargs or "{}")
+                if isinstance(kw, dict) and kw.get("jobs_limit") is not None:
+                    limit_val = int(kw["jobs_limit"])
+            except (TypeError, ValueError):
+                limit_val = form.cleaned_data.get("jobs_limit")
+            set_configured_max_queue_jobs(limit_val)
+
+    @admin.action(description="Push queued jobs to Redis now (using configured fair-feeder limit)")
+    def push_queue_now(self, request, queryset):
+        from scraper_app.views.fair_queue_views import feed_zomato_queue, get_configured_max_queue_jobs
+
+        limit = get_configured_max_queue_jobs()
+        res = feed_zomato_queue(max_global_queued=limit)
+        self.message_user(
+            request,
+            f"Pushed {res.get('fed_jobs', 0)} job(s) into 'zomato' (limit={limit}, Redis len={res.get('queued_in_redis', 0)}).",
+            messages.SUCCESS,
+        )
+
+    @admin.action(description="Recover failed jobs to Redis now")
+    def recover_failed_now(self, request, queryset):
+        from scraper_app.views.failed_jobs_views import FailedJobsHandler
+
+        pt = queryset.filter(name="recover-failed-jobs-every-5-minutes").first()
+        limit = None
+        if pt and pt.kwargs:
+            try:
+                kw = json.loads(pt.kwargs)
+                if isinstance(kw, dict) and kw.get("jobs_limit") is not None:
+                    limit = int(kw["jobs_limit"])
+            except (TypeError, ValueError):
+                pass
+        res = FailedJobsHandler().process_failed_jobs(max_jobs=limit)
+        self.message_user(
+            request,
+            f"Recovered {res.get('requeued_count', 0)} failed job(s) back to 'zomato' ({res.get('fallback_saved_count', 0)} finalized).",
+            messages.SUCCESS,
+        )
 

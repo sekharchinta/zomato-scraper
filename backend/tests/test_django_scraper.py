@@ -12,25 +12,21 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.test import Client, SimpleTestCase, TestCase
 from django.utils import timezone
-import django_rq
 
 from config import SINGLE_QUEUE_NAME
 from scraper_app.models import (
     RestaurantJob,
     RestaurantRecord,
     ScrapeBatch,
-    generate_location_key,
 )
-from scraper_app.parsers.parser import (
+from scraper_app.views.parser_views import (
     DEFAULT_FIELDS,
     build_delivery_document,
     extract_total_reviews_from_restaurant_data,
     parse_numeric_metric,
 )
-from scraper_app.workers.worker import (
-    generate_review_api_urls,
-    process_restaurant_pipeline_job,
-)
+from scraper_app.views.restaurant_views import process_restaurant_pipeline_job
+from scraper_app.views.review_views import generate_review_api_urls
 
 
 class TestMetricsAndParser(TestCase):
@@ -107,16 +103,16 @@ class TestMetricsAndParser(TestCase):
 
 class TestReviewApiGenerationAndPostgresPipeline(TestCase):
     def test_tasks_extractor_imports(self):
-        """Verifies restaurant and review extraction logic is located in the tasks package."""
-        from scraper_app.tasks.restaurant_extractor import (
+        """Verifies restaurant and review extraction logic is located in the views package."""
+        from scraper_app.views.restaurant_views import (
             extract_restaurant_details,
             process_restaurant_pipeline_job as pipeline_job_from_task,
         )
-        from scraper_app.tasks.review_extractor import (
+        from scraper_app.views.review_views import (
             extract_restaurant_reviews,
             generate_review_api_urls as rev_urls_from_task,
         )
-        from scraper_app.tasks import (
+        from scraper_app.views import (
             extract_restaurant_details as exp_res_details,
             extract_restaurant_reviews as exp_res_reviews,
             process_restaurant_pipeline_job as exp_pipeline_job,
@@ -154,7 +150,6 @@ class TestReviewApiGenerationAndPostgresPipeline(TestCase):
             batch_id=b_uuid,
             city="Hyderabad",
             location="Madhapur",
-            location_key="loc_hyderabad_madhapur",
             status="in_progress",
         )
         rec, created = RestaurantRecord.objects.update_or_create(
@@ -164,7 +159,6 @@ class TestReviewApiGenerationAndPostgresPipeline(TestCase):
                 "name": "Combined Biryani Point",
                 "city": "Hyderabad",
                 "location": "Madhapur",
-                "location_key": "loc_hyderabad_madhapur",
                 "page_url": "/hyderabad/combined-biryani-point",
                 "total_reviews": 2,
                 "reviews": [
@@ -230,7 +224,6 @@ class TestAPIsAndModels(TestCase):
             user=self.user,
             city="Hyderabad",
             location="Banjara Hills",
-            location_key="loc_hyderabad_banjara_hills",
             status="completed",
             progress=100,
             total_restaurants=1,
@@ -243,7 +236,6 @@ class TestAPIsAndModels(TestCase):
                 "name": "Live Kebab Hub",
                 "city": "Hyderabad",
                 "location": "Banjara Hills",
-                "location_key": "loc_hyderabad_banjara_hills",
                 "page_url": "/hyderabad/live-kebab-hub",
                 "total_reviews": 54,
                 "rating": "4.4",
@@ -282,32 +274,23 @@ class TestAPIsAndModels(TestCase):
         self.assertIn("total_batches", data["stats"])
 
     def test_isolated_queues_and_db_configuration(self):
-        """Verifies strictly ONE Redis queue ('zomato') is configured on the isolated Redis DB."""
-        expected_queues = {"zomato"}
-        self.assertEqual(set(settings.RQ_QUEUES.keys()), expected_queues)
-        self.assertNotIn("default", settings.RQ_QUEUES)
-        self.assertNotIn("zomato_single_queue", settings.RQ_QUEUES)
-        self.assertNotIn("locations_queue", settings.RQ_QUEUES)
-        self.assertNotIn("restaurants_queue", settings.RQ_QUEUES)
-        self.assertNotIn("reviews_queue", settings.RQ_QUEUES)
+        """Verifies Celery + Redis queues and isolated test DBs are configured cleanly."""
+        self.assertEqual(settings.CELERY_TASK_DEFAULT_QUEUE, "zomato")
+        self.assertEqual(settings.CELERY_RESTAURANT_QUEUE, "zomato")
+        self.assertEqual(settings.CELERY_EXTRACTION_QUEUE, "zomato_extraction")
+        self.assertEqual(settings.CELERY_SCHEDULER_QUEUE, "zomato_scheduler")
+        self.assertEqual(settings.CELERY_FAILED_QUEUE, "zomato_failed")
+        self.assertEqual(settings.ZOMATO_FAIR_MAX_GLOBAL_QUEUED, 40)
+        self.assertIn("scraper_app.tasks.extract_urls_task", settings.CELERY_TASK_ROUTES)
+        self.assertIn("scraper_app.tasks.process_restaurant_task", settings.CELERY_TASK_ROUTES)
+        self.assertIn("scraper_app.tasks.run_fair_feeder", settings.CELERY_TASK_ROUTES)
+        self.assertIn("scraper_app.tasks.recover_failed_restaurant_jobs", settings.CELERY_TASK_ROUTES)
+        self.assertIn("fair-feeder-every-1-minute", settings.CELERY_BEAT_SCHEDULE)
+        self.assertIn("recover-failed-jobs-every-5-minutes", settings.CELERY_BEAT_SCHEDULE)
         self.assertTrue(settings.IS_TESTING)
         self.assertEqual(settings.REDIS_DB, 2)
-        for q_name, q_cfg in settings.RQ_QUEUES.items():
-            self.assertEqual(q_cfg["DB"], settings.REDIS_DB)
-
-    def test_generate_location_key(self):
-        """Verifies deterministic unique key generation for PostgreSQL caching."""
-        k1 = generate_location_key("Hyderabad", "Banjara Hills")
-        self.assertEqual(k1, "loc_hyderabad_banjara_hills")
-
-        k2 = generate_location_key("Hyderabad", "ALL")
-        self.assertEqual(k2, "loc_hyderabad_all")
-
-        k3 = generate_location_key("Bengaluru", {"entity_id": 304, "entity_title": "Indiranagar"})
-        self.assertEqual(k3, "loc_bengaluru_indiranagar_304")
-
-        k4 = generate_location_key("Mumbai", {"entity_type": "all", "entity_title": "All Locations"})
-        self.assertEqual(k4, "loc_mumbai_all")
+        self.assertEqual(settings.CELERY_REDIS_DB, 5)
+        self.assertEqual(settings.CELERY_RESULT_REDIS_DB, 6)
 
     def test_scrape_status_api_not_found_handling(self):
         """Verifies querying a non-existent batch returns 404 with active/queued recovery info."""
@@ -342,41 +325,66 @@ class TestAPIsAndModels(TestCase):
 
 class TestRetryAndFailedJobsRecovery(TestCase):
     def setUp(self):
-        q = django_rq.get_queue(SINGLE_QUEUE_NAME)
-        q._commit_mode = "auto"
-        q.empty()
+        from scraper_app.views.fair_queue_views import FairQueue, get_celery_broker_connection
+
+        self.broker_conn = get_celery_broker_connection()
+        FairQueue.resolve_queue(SINGLE_QUEUE_NAME, broker_connection=self.broker_conn).empty()
 
     def tearDown(self):
-        django_rq.get_queue(SINGLE_QUEUE_NAME).empty()
+        from scraper_app.views.fair_queue_views import FairQueue
+
+        FairQueue.resolve_queue(SINGLE_QUEUE_NAME, broker_connection=self.broker_conn).empty()
 
     def test_producer_enqueues_tasks_with_3_retries(self):
-        from scraper_app.producers.producer import enqueue_pipeline_restaurant_job
+        from scraper_app.models import ScrapeBatch
+        from scraper_app.tasks import process_restaurant_task
+        from scraper_app.views.fair_queue_views import FairQueue, clear_batch_from_zomato_queue
+        from scraper_app.views.producer_views import enqueue_pipeline_restaurant_job
 
-        b_id = str(uuid.uuid4())
-        job = enqueue_pipeline_restaurant_job(
+        with self.assertRaises(ValueError):
+            enqueue_pipeline_restaurant_job(
+                batch_id=str(uuid.uuid4()),
+                job_record_id=1,
+                restaurant_url="/hyderabad/missing-batch",
+                name="Missing Batch Rest",
+            )
+
+        batch = ScrapeBatch.objects.create(city="Hyderabad", location="TestArea")
+        b_id = str(batch.requestid)
+        job_rec = RestaurantJob.objects.create(
+            batch=batch,
+            name="Test Rest",
+            page_url="/hyderabad/test-rest",
+            stage="pending",
+        )
+        async_res = enqueue_pipeline_restaurant_job(
             batch_id=b_id,
-            job_record_id=1,
+            job_record_id=job_rec.id,
             restaurant_url="/hyderabad/test-rest",
             name="Test Rest",
         )
-        self.assertEqual(job.retries_left, 3)
-        self.assertEqual(job.retry_intervals, [1, 2, 4])
+        self.assertTrue(async_res.id)
+        self.assertEqual(process_restaurant_task.max_retries, 3)
+        job_rec.refresh_from_db()
+        self.assertEqual(job_rec.celery_task_id, str(async_res.id))
+
+        q_root = FairQueue.resolve_queue(SINGLE_QUEUE_NAME, broker_connection=self.broker_conn)
+        self.assertEqual(q_root.count, 1)
+        clear_batch_from_zomato_queue(self.broker_conn, batch_id=b_id)
 
     def test_failed_jobs_handler_secondary_requeue_and_fallback(self):
-        from rq.job import Job
-        from rq.registry import FailedJobRegistry
-        from scraper_app.tasks.base import DEFAULT_RETRY
-        from scraper_app.workers.failed_jobs import FailedJobsHandler
+        from scraper_app.views.failed_jobs_views import MAX_JOB_RETRIES, FailedJobsHandler
+        from scraper_app.views.fair_queue_views import clear_batch_from_zomato_queue
 
+        self.assertEqual(MAX_JOB_RETRIES, 3)
         test_res_id = 999333
         b_uuid = uuid.uuid4()
         batch = ScrapeBatch.objects.create(
             batch_id=b_uuid,
             city="Hyderabad",
             location="Ameerpet",
-            location_key="loc_hyderabad_ameerpet",
             total_restaurants=1,
-            status="in_progress",
+            status="processing_restaurants",
         )
 
         job_rec = RestaurantJob.objects.create(
@@ -386,66 +394,44 @@ class TestRetryAndFailedJobsRecovery(TestCase):
             page_url="/hyderabad/ameerpet-cafe",
             stage="reviews_failed",
             last_review_page=1,
+            retries_count=0,
         )
-
-        q = django_rq.get_queue(SINGLE_QUEUE_NAME)
-        reg = FailedJobRegistry(queue=q)
-        for old_jid in reg.get_job_ids():
-            reg.remove(old_jid)
-
-        # 1. Create Job directly and add to FailedJobRegistry
-        job = Job.create(
-            process_restaurant_pipeline_job,
-            kwargs={
-                "batch_id": str(b_uuid),
-                "job_record_id": job_rec.id,
-                "restaurant_url": "/hyderabad/ameerpet-cafe",
-                "name": "Ameerpet Cafe",
-                "city": "Hyderabad",
-                "location": "Ameerpet",
-                "location_key": "loc_hyderabad_ameerpet",
-                "resume_stage": "reviews_failed",
-            },
-            connection=q.connection,
-            retry=DEFAULT_RETRY,
-        )
-        job.origin = SINGLE_QUEUE_NAME
-        job.save()
-
-        reg.add(job, exc_string="Simulated initial 3-retry failure on review page 2")
-        self.assertIn(job.id, reg.get_job_ids())
 
         handler = FailedJobsHandler(queues=[SINGLE_QUEUE_NAME])
+        before_failed = handler.get_failed_counts()[SINGLE_QUEUE_NAME]
+        self.assertGreaterEqual(before_failed, 1)
 
-        # Stage 2: Process failed jobs -> should requeue into same queue with resume_stage
-        res1 = handler.process_failed_jobs()
+        # Stage 1: Process failed jobs -> requeues into 'zomato' with resume_stage='reviews_failed' and retries_count=0
+        res1 = handler.process_failed_jobs(batch_id=str(b_uuid))
         self.assertEqual(res1["requeued_count"], 1)
-        self.assertIn(job.id, res1["requeued_job_ids"])
-        job.refresh()
-        self.assertTrue(job.meta.get("secondary_attempt_done"))
-        self.assertEqual(job.retries_left, 3)
-        self.assertEqual(job.kwargs.get("resume_stage"), "reviews_failed")
+        job_rec.refresh_from_db()
+        self.assertTrue(job_rec.secondary_attempt_done)
+        self.assertEqual(job_rec.retries_count, 0)
+        self.assertEqual(job_rec.stage, "pending")
+        self.assertTrue(job_rec.celery_task_id)
 
-        # Stage 3: Job fails again on secondary attempt -> lands in FailedJobRegistry again
-        reg.add(job, exc_string="Simulated secondary 3-retry failure")
+        # Stage 2: Job reaches max 3 retries and fails again -> fallback persisted into PostgreSQL
+        job_rec.stage = "reviews_failed"
+        job_rec.retries_count = 3
+        job_rec.error_message = "Simulated max 3-retry failure"
+        job_rec.save(update_fields=["stage", "retries_count", "error_message", "updated_at"])
 
-        # Process failed jobs again -> should recognize secondary_attempt_done, save fallback into PostgreSQL, and dismiss
-        res2 = handler.process_failed_jobs()
+        res2 = handler.process_failed_jobs(batch_id=str(b_uuid))
         self.assertEqual(res2["fallback_saved_count"], 1)
-        self.assertIn(job.id, res2["fallback_saved_job_ids"])
+        self.assertEqual(handler.get_failed_counts()[SINGLE_QUEUE_NAME], before_failed - 1)
 
-        # Job is dismissed from registry
-        self.assertNotIn(job.id, reg.get_job_ids())
+        job_rec.refresh_from_db()
+        self.assertEqual(job_rec.stage, "failed_all_retries")
 
-        # Verify fallback data persisted in PostgreSQL 'zomato_restaurants'
-        pg_rec = RestaurantRecord.objects.filter(restaurant_id=test_res_id).first()
+        pg_rec = RestaurantRecord.objects.filter(requestid=batch, pageurl="/hyderabad/ameerpet-cafe").first()
         self.assertIsNotNone(pg_rec)
         self.assertEqual(pg_rec.status, "failed_all_retries")
         self.assertEqual(pg_rec.reviews, [])
 
-        # Batch progress updated
         batch.refresh_from_db()
         self.assertEqual(batch.failed_jobs, 1)
+        self.assertEqual(batch.status, "completed")
+        clear_batch_from_zomato_queue(self.broker_conn, batch_id=str(b_uuid))
 
 
 class TestLocationSearchLive(TestCase):
@@ -514,45 +500,51 @@ class TestLocationSearchLive(TestCase):
 
 
 class TestUrlExtractionAndSingleQueuePipeline(TestCase):
-    """Verifies that URL extraction runs entirely through the single queue 'zomato'."""
+    """Verifies that URL extraction and restaurant tasks run through Celery + Redis queues."""
 
     def setUp(self):
+        from scraper_app.views.fair_queue_views import FairQueue, get_celery_broker_connection
+
         self.client = Client()
         self.user = User.objects.create_user(username="queue_test_user", email="queue_test_user@example.com")
         self.client.force_login(self.user)
-        q = django_rq.get_queue(SINGLE_QUEUE_NAME)
-        q._commit_mode = "auto"
-        q.empty()
+        self.broker_conn = get_celery_broker_connection()
+        FairQueue.resolve_queue(SINGLE_QUEUE_NAME, broker_connection=self.broker_conn).empty()
+        FairQueue.resolve_queue("zomato_extraction", broker_connection=self.broker_conn).empty()
 
     def tearDown(self):
-        django_rq.get_queue(SINGLE_QUEUE_NAME).empty()
+        from scraper_app.views.fair_queue_views import FairQueue
+
+        FairQueue.resolve_queue(SINGLE_QUEUE_NAME, broker_connection=self.broker_conn).empty()
+        FairQueue.resolve_queue("zomato_extraction", broker_connection=self.broker_conn).empty()
 
     def test_dispatch_scrape_enqueues_url_extraction_task(self):
-        from scraper_app.producers.producer import dispatch_scrape_request
-        from rq.job import Job
+        from scraper_app.views.fair_queue_views import FairQueue, clear_batch_from_zomato_queue
+        from scraper_app.views.producer_views import dispatch_scrape_request
 
         result = dispatch_scrape_request(
             city="Hyderabad",
             location_raw="Banjara Hills",
         )
         self.assertEqual(result["status"], "queued")
-        self.assertEqual(result["queue"], "zomato")
+        self.assertEqual(result["queue"], "zomato_extraction")
         self.assertIn("batch_id", result)
-        self.assertIn("rq_job_id", result)
+        self.assertIn("celery_task_id", result)
 
-        q = django_rq.get_queue("zomato")
-        job = Job.fetch(result["rq_job_id"], connection=q.connection)
-        self.assertEqual(job.func_name, "scraper_app.tasks.url_extractor.extract_urls_from_latlongs")
-        self.assertEqual(job.kwargs["city"], "Hyderabad")
+        q_ext = FairQueue.resolve_queue(result["queue"], broker_connection=self.broker_conn)
+        self.assertEqual(q_ext.count, 1)
+        tid, kwargs = q_ext.get_queued_messages()[0]
+        self.assertEqual(tid, result["celery_task_id"])
+        self.assertEqual(kwargs["city"], "Hyderabad")
+        clear_batch_from_zomato_queue(self.broker_conn, batch_id=result["batch_id"])
 
-        # Verify batch created in PostgreSQL
         batch = ScrapeBatch.objects.get(batch_id=result["batch_id"])
         self.assertEqual(batch.status, "queued")
         self.assertEqual(batch.city, "Hyderabad")
 
     def test_direct_restaurant_url_enqueues_pipeline_job(self):
-        from scraper_app.producers.producer import dispatch_scrape_request
-        from rq.job import Job
+        from scraper_app.views.fair_queue_views import FairQueue
+        from scraper_app.views.producer_views import dispatch_scrape_request
 
         result = dispatch_scrape_request(
             city="Hyderabad",
@@ -560,22 +552,18 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
         )
         self.assertEqual(result["status"], "queued")
         self.assertEqual(result["total_restaurants"], 1)
-        self.assertIn("rq_job_id", result)
+        self.assertIn("celery_task_id", result)
 
-        q = django_rq.get_queue("zomato")
-        job = Job.fetch(result["rq_job_id"], connection=q.connection)
-        self.assertIn(job.func_name, [
-            "scraper_app.tasks.restaurant_extractor.process_restaurant_pipeline_job",
-            "scraper_app.workers.worker.process_restaurant_pipeline_job",
-        ])
-        self.assertEqual(job.kwargs["restaurant_url"], "/hyderabad/bawarchi-rtc-x-roads/info")
+        q = FairQueue.resolve_queue("zomato", broker_connection=self.broker_conn)
+        self.assertEqual(q.count, 1)
+        tid, kwargs = q.get_queued_messages()[0]
+        self.assertEqual(tid, result["celery_task_id"])
+        self.assertEqual(kwargs["restaurant_url"], "/hyderabad/bawarchi-rtc-x-roads/info")
 
-    @patch("scraper_app.tasks.url_extractor.get_active_scraper")
+    @patch("scraper_app.views.url_extraction_views.get_active_scraper")
     def test_extract_location_urls_task_enqueues_restaurants_into_zomato(self, mock_get_scraper):
-        from scraper_app.tasks.url_extractor import extract_urls_from_latlongs as extract_location_urls_task
-        from rq.job import Job
+        from scraper_app.views.url_extraction_views import extract_urls_from_latlongs as extract_location_urls_task
 
-        # Mock scraper
         mock_scraper = MagicMock()
         mock_scraper.resolve_location.return_value = {
             "entity_id": "123",
@@ -607,7 +595,6 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
         mock_scraper.session.post.return_value = mock_resp
         mock_get_scraper.return_value = mock_scraper
 
-        # Create batch
         b_uuid = uuid.uuid4()
         batch = ScrapeBatch.objects.create(
             batch_id=b_uuid,
@@ -626,23 +613,29 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
 
         self.assertEqual(res["status"], "success")
         self.assertEqual(res["total_urls"], 2)
+        self.assertIsNone(res["dispatch"])
 
-        # Verify RestaurantJob rows created in PostgreSQL
+        # URL extractor stores ONLY into zomato_jobs; Redis 'zomato' remains empty until Beat calls Producer
         jobs = RestaurantJob.objects.filter(batch=batch)
         self.assertEqual(jobs.count(), 2)
-        q = django_rq.get_queue("zomato")
         for j in jobs:
-            self.assertTrue(j.rq_job_id)
-            job = Job.fetch(j.rq_job_id, connection=q.connection)
-            self.assertIn(job.func_name, [
-            "scraper_app.tasks.restaurant_extractor.process_restaurant_pipeline_job",
-            "scraper_app.workers.worker.process_restaurant_pipeline_job",
-        ])
+            self.assertEqual(j.stage, "pending")
+            self.assertEqual(j.celery_task_id, "")
+        self.assertEqual(int(self.broker_conn.llen("zomato")), 0)
 
-    @patch("scraper_app.tasks.url_extractor.get_active_scraper")
+        from scraper_app.tasks import run_fair_feeder
+
+        feed_res = run_fair_feeder.apply().get()
+        self.assertEqual(feed_res["feeder"]["status"], "fed")
+        self.assertEqual(feed_res["feeder"]["fed_jobs"], 2)
+        for j in RestaurantJob.objects.filter(batch=batch):
+            self.assertTrue(j.celery_task_id)
+        self.assertEqual(int(self.broker_conn.llen("zomato")), 2)
+
+    @patch("scraper_app.views.url_extraction_views.get_active_scraper")
     def test_extract_location_urls_task_multi_page_pagination(self, mock_get_scraper):
         """Verifies extract_location_urls_task paginates beyond page 1 when hasMore is True in searchMetaData."""
-        from scraper_app.tasks.url_extractor import extract_urls_from_latlongs as extract_location_urls_task
+        from scraper_app.views.url_extraction_views import extract_urls_from_latlongs as extract_location_urls_task
 
         mock_scraper = MagicMock()
         mock_scraper.resolve_location.return_value = {
@@ -720,10 +713,10 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
         job_names = set(jobs.values_list("name", flat=True))
         self.assertEqual(job_names, {"Bawarchi", "Paradise", "Shah Ghouse", "Pista House"})
 
-    @patch("scraper_app.tasks.url_extractor.get_active_scraper")
+    @patch("scraper_app.views.url_extraction_views.get_active_scraper")
     def test_extract_location_urls_strict_locality_filtering(self, mock_get_scraper):
         """Verifies strict locality filtering drops delivery-radius restaurants from other areas and does not fallback."""
-        from scraper_app.tasks.url_extractor import extract_urls_from_latlongs as extract_location_urls_task
+        from scraper_app.views.url_extraction_views import extract_urls_from_latlongs as extract_location_urls_task
 
         mock_scraper = MagicMock()
         mock_scraper.resolve_location.return_value = {
@@ -797,10 +790,10 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
         self.assertEqual(batch.total_restaurants, 2)
         self.assertEqual(RestaurantJob.objects.filter(batch=batch).count(), 2)
 
-    @patch("scraper_app.tasks.url_extractor.get_active_scraper")
+    @patch("scraper_app.views.url_extraction_views.get_active_scraper")
     def test_extract_location_urls_matching_locality_and_all_locations(self, mock_get_scraper):
         """Verifies that matching localities and 'All Locations' allow restaurants through."""
-        from scraper_app.tasks.url_extractor import extract_urls_from_latlongs as extract_location_urls_task
+        from scraper_app.views.url_extraction_views import extract_urls_from_latlongs as extract_location_urls_task
 
         mock_scraper = MagicMock()
         mock_scraper.resolve_location.return_value = {
@@ -869,10 +862,10 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
         )
         self.assertEqual(res2["total_urls"], 1)
 
-    @patch("scraper_app.tasks.url_extractor.get_active_scraper")
+    @patch("scraper_app.views.url_extraction_views.get_active_scraper")
     def test_city_boundary_guard_rejects_foreign_town_restaurants(self, mock_get_scraper):
         """Verifies extraction captures all delivery restaurants returned in SECTION_SEARCH_RESULT without filters."""
-        from scraper_app.tasks.url_extractor import extract_urls_from_latlongs as extract_location_urls_task
+        from scraper_app.views.url_extraction_views import extract_urls_from_latlongs as extract_location_urls_task
 
         mock_scraper = MagicMock()
         mock_scraper.resolve_location.return_value = {
@@ -943,10 +936,10 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
         self.assertEqual(jobs.count(), 2)
         self.assertEqual(jobs.first().restaurant_id, 1001)
 
-    @patch("scraper_app.tasks.location_extractor.ZomatoScraper")
+    @patch("scraper_app.views.search_locations_views.ZomatoScraper")
     def test_resolve_locations_list_filters_highway_connector_routes(self, mock_scraper_cls):
         """Verifies resolve_locations_list filters out inter-city highway connector routes with ' - '."""
-        from scraper_app.producers.producer import resolve_locations_list
+        from scraper_app.views.producer_views import resolve_locations_list
 
         mock_inst = MagicMock()
         mock_inst.get_location_suggestions.return_value = [
@@ -966,76 +959,59 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
         self.assertNotIn("Palakollu - Razole Road", titles)
         self.assertNotIn("Palakollu - Valluru Road", titles)
 
-    def test_worker_singleton_lock_prevents_duplicate_instances(self):
-        """Verifies WorkerSingletonLock blocks duplicate instances and provides running process info."""
-        import os
-        import tempfile
-        from pathlib import Path
-        from scraper_app.workers.worker_lock import (
-            WorkerSingletonLock,
-            format_already_running_banner,
-        )
+    def test_run_workers_has_no_lock_and_generates_unique_hostnames(self):
+        """Verifies run_workers can be launched multiple times without a lock and assigns unique node names."""
+        from django.core.management import call_command
+        from zomato_scraper.celery import app as celery_app
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            lock1 = WorkerSingletonLock(queue_name="zomato", num_workers=3)
-            lock1.lock_path = Path(tmp_dir) / ".worker_manager.lock"
+        captured_argvs = []
+        with patch("scraper_app.management.commands.run_workers.feed_zomato_queue"), \
+             patch.object(celery_app, "worker_main", side_effect=lambda argv: captured_argvs.append(argv)):
+            call_command("run_workers", workers=2)
+            call_command("run_workers", workers=3)
 
-            lock2 = WorkerSingletonLock(queue_name="zomato", num_workers=3)
-            lock2.lock_path = Path(tmp_dir) / ".worker_manager.lock"
+        self.assertEqual(len(captured_argvs), 2)
+        h1 = next(a.split("=", 1)[1] for a in captured_argvs[0] if a.startswith("--hostname="))
+        h2 = next(a.split("=", 1)[1] for a in captured_argvs[1] if a.startswith("--hostname="))
+        self.assertNotEqual(h1, h2)
+        self.assertIn("--concurrency=2", captured_argvs[0])
+        self.assertIn("--concurrency=3", captured_argvs[1])
 
-            # Instance 1 acquires lock
-            with patch("scraper_app.workers.worker_lock.find_running_worker_supervisor", return_value=None):
-                ok1, info1 = lock1.acquire()
-                self.assertTrue(ok1)
-                self.assertIsNone(info1)
-                self.assertTrue(lock1.is_locked)
+    def test_run_workers_isolated_roles(self):
+        """Verifies --role extraction/restaurant/scheduler bind separate workers to separate queues."""
+        from django.core.management import call_command
+        from zomato_scraper.celery import app as celery_app
 
-                # Instance 2 attempts to acquire lock on the same file -> must fail!
-                ok2, info2 = lock2.acquire()
-                self.assertFalse(ok2)
-                self.assertIsNotNone(info2)
-                self.assertEqual(info2.get("pid"), os.getpid())
+        captured_argvs = []
+        with patch("scraper_app.management.commands.run_workers.feed_zomato_queue") as mock_feed, \
+             patch.object(celery_app, "worker_main", side_effect=lambda argv: captured_argvs.append(argv)):
+            call_command("run_workers", role="extraction", workers=2)
+            call_command("run_workers", role="restaurant", workers=4)
+            call_command("run_workers", role="scheduler", workers=2)
 
-                # Release instance 1
-                lock1.release()
-                self.assertFalse(lock1.is_locked)
-
-                # Now instance 2 can acquire lock cleanly
-                ok2_after, info2_after = lock2.acquire()
-                self.assertTrue(ok2_after)
-                self.assertIsNone(info2_after)
-                lock2.release()
-
-    def test_format_already_running_banner(self):
-        """Verifies the already-running error banner contains PID, TTY, user, and instructions."""
-        from scraper_app.workers.worker_lock import format_already_running_banner
-
-        sample_info = {
-            "pid": 831545,
-            "tty": "pts/2",
-            "tty_display": "pts/2 (/dev/pts/2)",
-            "user": "sekhar",
-            "etime": "07:45",
-            "cmd": "python manage.py run_workers",
-            "child_workers_count": 3,
-        }
-        banner = format_already_running_banner(sample_info, queue_name="zomato")
-        self.assertIn("831545", banner)
-        self.assertIn("pts/2", banner)
-        self.assertIn("sekhar", banner)
-        self.assertIn("zomato", banner)
-        self.assertIn("kill -TERM 831545", banner)
+        self.assertEqual(len(captured_argvs), 3)
+        # extraction-worker consumes only zomato_extraction and does not call feed_zomato_queue
+        self.assertIn("--queues=zomato_extraction", captured_argvs[0])
+        self.assertIn("--queues=zomato", captured_argvs[1])
+        self.assertIn("--queues=zomato_scheduler", captured_argvs[2])
+        self.assertEqual(mock_feed.call_count, 2)
+        h_ext = next(a.split("=", 1)[1] for a in captured_argvs[0] if a.startswith("--hostname="))
+        h_res = next(a.split("=", 1)[1] for a in captured_argvs[1] if a.startswith("--hostname="))
+        h_sch = next(a.split("=", 1)[1] for a in captured_argvs[2] if a.startswith("--hostname="))
+        self.assertTrue(h_ext.startswith("worker-extraction-"))
+        self.assertTrue(h_res.startswith("worker-restaurant-"))
+        self.assertTrue(h_sch.startswith("worker-scheduler-"))
 
     def test_delete_batch_api_deletes_db_and_redis_jobs(self):
-        """Verifies delete_batch_api deletes ScrapeBatch, RestaurantJobs, and Redis queue jobs."""
-        from django.test import Client
-        import django_rq
+        """Verifies delete_batch_api deletes ScrapeBatch, RestaurantJobs, and Celery Redis queue tasks."""
         from scraper_app.models import RestaurantJob, RestaurantRecord, ScrapeBatch
-        from scraper_app.workers.worker import process_restaurant_pipeline_job
+        from scraper_app.tasks import process_restaurant_task
+        from scraper_app.views.fair_queue_views import FairQueue, get_celery_broker_connection
 
-        q = django_rq.get_queue("zomato")
+        broker_conn = get_celery_broker_connection()
+        q = FairQueue.resolve_queue("zomato", broker_connection=broker_conn)
+        q.empty()
 
-        # Create batch in DB
         batch = ScrapeBatch.objects.create(
             user=self.user,
             city="Visakhapatnam",
@@ -1044,41 +1020,41 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
             total_restaurants=1,
         )
 
-        # Create restaurant job
         j1 = RestaurantJob.objects.create(
             batch=batch,
             name="Sea Pearl",
             page_url="/vizag/sea-pearl/info",
             stage="pending",
         )
-        rq1 = q.enqueue(process_restaurant_pipeline_job, batch_id=str(batch.batch_id), job_record_id=j1.id, restaurant_url="/vizag/sea-pearl/info")
-        j1.rq_job_id = rq1.id
-        j1.save(update_fields=["rq_job_id"])
+        t1 = process_restaurant_task.apply_async(
+            kwargs={"batch_id": str(batch.batch_id), "job_record_id": j1.id, "restaurant_url": "/vizag/sea-pearl/info"},
+            queue="zomato",
+        )
+        j1.celery_task_id = str(t1.id)
+        j1.save(update_fields=["celery_task_id"])
 
-        # Also create a partial RestaurantRecord for this batch
         RestaurantRecord.objects.create(
             restaurant_id=98765432,
             batch=batch,
             name="Sea Pearl",
             city="Visakhapatnam",
             location="Beach Road",
-            location_key="loc_visakhapatnam_beach_road",
         )
 
         self.assertTrue(ScrapeBatch.objects.filter(batch_id=batch.batch_id).exists())
         self.assertEqual(RestaurantJob.objects.filter(batch=batch).count(), 1)
         self.assertEqual(RestaurantRecord.objects.filter(batch=batch).count(), 1)
+        self.assertEqual(q.count, 1)
 
-        # Call delete_batch_api
         resp = self.client.post(f"/api/delete-batch/{batch.batch_id}/")
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         self.assertEqual(data["status"], "success")
 
-        # Verify completely deleted from PostgreSQL
         self.assertFalse(ScrapeBatch.objects.filter(batch_id=batch.batch_id).exists())
         self.assertFalse(RestaurantJob.objects.filter(batch_id=batch.batch_id).exists())
         self.assertFalse(RestaurantRecord.objects.filter(batch_id=batch.batch_id).exists())
+        self.assertEqual(q.count, 0)
 
     def test_delete_batch_api_not_found(self):
         """Verifies delete_batch_api returns 404 for nonexistent batch."""
@@ -1087,61 +1063,81 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
         data = resp.json()
         self.assertEqual(data["status"], "error")
 
-    def test_fresh_restaurant_url_clears_queue_before_starting_pipeline(self):
-        """Verifies providing a fresh restaurant URL checks and clears existing jobs from the queue and waits 5s before starting."""
-        import django_rq
-        from unittest.mock import MagicMock, patch
-        from scraper_app.producers.producer import dispatch_scrape_request
+    def test_fresh_restaurant_url_routes_to_isolated_subqueue_without_clearing_others(self):
+        """Verifies a direct restaurant URL routes into 'zomato' without clearing other users' tasks."""
+        from django.contrib.auth.models import User
+        from scraper_app.tasks import process_restaurant_task
+        from scraper_app.views.fair_queue_views import FairQueue, clear_batch_from_zomato_queue, get_celery_broker_connection
+        from scraper_app.views.producer_views import dispatch_scrape_request
 
-        real_q = django_rq.get_queue("zomato")
-        mock_q = MagicMock(wraps=real_q)
-        mock_q.__len__.return_value = 5
+        broker_conn = get_celery_broker_connection()
+        User.objects.create_user(username="other_subq_user", email="other@example.com")
+        q_root = FairQueue.resolve_queue("zomato", broker_connection=broker_conn)
+        q_root.empty()
+        other_batch_id = "00000000-0000-0000-0000-000000000111"
+        process_restaurant_task.apply_async(
+            kwargs={"batch_id": other_batch_id, "job_record_id": 1, "restaurant_url": "/hyd/other"},
+            queue="zomato",
+        )
 
-        with patch("scraper_app.producers.producer.django_rq.get_queue", return_value=mock_q), \
-             patch("scraper_app.producers.producer.time.sleep") as mock_sleep:
-            result = dispatch_scrape_request(
-                city="Hyderabad",
-                restaurant_url="/hyderabad/paradise-biryani-secunderabad/info",
-            )
-            self.assertEqual(result["status"], "queued")
-            mock_q.empty.assert_called_once()
-            mock_sleep.assert_called_with(5.0)
+        result = dispatch_scrape_request(
+            city="Hyderabad",
+            restaurant_url="/hyderabad/paradise-biryani-secunderabad/info",
+            user=self.user,
+        )
+        self.assertEqual(result["status"], "queued")
+        self.assertEqual(result["queue"], "zomato")
+        self.assertEqual(q_root.count, 2)
+        clear_batch_from_zomato_queue(broker_conn, batch_id=other_batch_id)
+        clear_batch_from_zomato_queue(broker_conn, batch_id=result["batch_id"])
 
     def test_normal_location_enqueueing_does_not_clear_queue(self):
-        """Verifies normal location scraping preserves existing queue jobs without arbitrary clearing."""
-        import django_rq
-        from unittest.mock import patch
-        from scraper_app.producers.producer import dispatch_scrape_request
+        """Verifies normal location scraping preserves existing 'zomato_extraction' tasks without clearing."""
+        from scraper_app.views.fair_queue_views import FairQueue, clear_batch_from_zomato_queue, get_celery_broker_connection
+        from scraper_app.views.producer_views import dispatch_scrape_request
 
-        q = django_rq.get_queue("zomato")
-        with patch.object(q, "empty") as mock_empty:
+        broker_conn = get_celery_broker_connection()
+        q_ext = FairQueue.resolve_queue("zomato_extraction", broker_connection=broker_conn)
+        with patch.object(q_ext, "empty") as mock_empty:
             result = dispatch_scrape_request(
                 city="Hyderabad",
                 location_raw="Jubilee Hills",
             )
             self.assertEqual(result["status"], "queued")
             mock_empty.assert_not_called()
+            clear_batch_from_zomato_queue(broker_conn, batch_id=result["batch_id"])
 
-    def test_clear_queue_with_delay_waits_5_seconds(self):
-        """Verifies clear_queue_with_delay clears queue and FailedJobRegistry, then pauses for 5 seconds."""
-        from unittest.mock import MagicMock, patch
-        from scraper_app.producers.producer import clear_queue_with_delay
+    def test_clear_batch_on_terminate_keeps_other_batches_intact(self):
+        """Verifies terminating batch_1 clears ONLY batch_1 tasks from 'zomato', keeping other batches intact."""
+        from django.contrib.auth.models import User
+        from scraper_app.models import ScrapeBatch
+        from scraper_app.tasks import process_restaurant_task
+        from scraper_app.views.fair_queue_views import FairQueue, clear_batch_from_zomato_queue, get_celery_broker_connection
 
-        mock_q = MagicMock()
-        mock_q.__len__.return_value = 10
+        broker_conn = get_celery_broker_connection()
+        other_user = User.objects.create_user(username="other_term_user", email="other_term@example.com")
+        batch_1 = ScrapeBatch.objects.create(user=self.user, city="Hyderabad", location="Batch 1", status="processing_restaurants")
+        batch_2 = ScrapeBatch.objects.create(user=other_user, city="Hyderabad", location="Batch 2", status="processing_restaurants")
 
-        with patch("scraper_app.producers.producer.time.sleep") as mock_sleep, \
-             patch("scraper_app.producers.producer.FailedJobRegistry") as mock_registry_cls:
-            mock_registry = MagicMock()
-            mock_registry.get_job_ids.return_value = ["failed-job-1"]
-            mock_registry_cls.return_value = mock_registry
+        q_root = FairQueue.resolve_queue("zomato", broker_connection=broker_conn)
+        q_root.empty()
 
-            cleared = clear_queue_with_delay(mock_q, "zomato", delay_seconds=5.0)
+        process_restaurant_task.apply_async(
+            kwargs={"batch_id": str(batch_1.requestid), "job_record_id": 11, "restaurant_url": "/hyd/b1-pend"},
+            queue="zomato",
+        )
+        process_restaurant_task.apply_async(
+            kwargs={"batch_id": str(batch_2.requestid), "job_record_id": 20, "restaurant_url": "/hyd/b2-keep"},
+            queue="zomato",
+        )
 
-            self.assertTrue(cleared)
-            mock_q.empty.assert_called_once()
-            mock_registry.remove.assert_called_once_with("failed-job-1")
-            mock_sleep.assert_called_once_with(5.0)
+        resp = self.client.post(f"/api/terminate-batch/{batch_1.batch_id}/")
+        self.assertEqual(resp.status_code, 200)
+
+        self.assertEqual(q_root.count, 1)
+        _, remaining_kwargs = q_root.get_queued_messages()[0]
+        self.assertEqual(str(remaining_kwargs.get("batch_id")), str(batch_2.requestid))
+        clear_batch_from_zomato_queue(broker_conn, batch_id=batch_2.requestid)
 
     def test_viewing_queued_request_data_is_disabled(self):
         """Verifies get_scrape_data_api disables viewing data for queued batches."""
@@ -1174,7 +1170,7 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
     def test_process_restaurant_pipeline_job_auto_heals_missing_record(self):
         """Verifies process_restaurant_pipeline_job auto-creates RestaurantJob if passed restaurant_id directly."""
         from scraper_app.models import RestaurantJob, ScrapeBatch
-        from scraper_app.workers.worker import process_restaurant_pipeline_job
+        from scraper_app.views.restaurant_views import process_restaurant_pipeline_job
         from unittest.mock import MagicMock, patch
 
         batch = ScrapeBatch.objects.create(
@@ -1183,7 +1179,7 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
             status="processing_restaurants",
         )
 
-        with patch("scraper_app.tasks.restaurant_extractor.get_active_scraper") as mock_scraper_cls:
+        with patch("scraper_app.views.restaurant_views.get_active_scraper") as mock_scraper_cls:
             mock_scraper = MagicMock()
             mock_scraper.session.get.return_value.status_code = 200
             mock_scraper.session.get.return_value.json.return_value = {
@@ -1209,7 +1205,7 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
 
     def test_process_restaurant_pipeline_job_skips_cancelled_batch(self):
         """Verifies process_restaurant_pipeline_job cleanly skips orphaned jobs from deleted batches."""
-        from scraper_app.workers.worker import process_restaurant_pipeline_job
+        from scraper_app.views.restaurant_views import process_restaurant_pipeline_job
 
         res = process_restaurant_pipeline_job(
             batch_id="00000000-0000-0000-0000-000000000000",
@@ -1259,7 +1255,6 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
             name="Biryani House",
             city="Hyderabad",
             location="Madhapur",
-            location_key="loc_hyderabad_madhapur",
             delivery_document={"name": "Biryani House", "rating": 4.5},
         )
 
@@ -1297,7 +1292,7 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
 
         # CRITICAL: Next queued batch MUST be triggered and start execution!
         next_batch.refresh_from_db()
-        self.assertIn(next_batch.status, ["extracting_urls", "processing_restaurants"])
+        self.assertEqual(next_batch.status, "processing_restaurants")
 
     def test_start_queued_batch_api(self):
         """Verifies start_queued_batch_api enqueues jobs and moves queued batch to active status."""
@@ -1314,5 +1309,5 @@ class TestUrlExtractionAndSingleQueuePipeline(TestCase):
         self.assertEqual(data["status"], "success")
 
         batch.refresh_from_db()
-        self.assertEqual(batch.status, "extracting_urls")
+        self.assertEqual(batch.status, "processing_restaurants")
 

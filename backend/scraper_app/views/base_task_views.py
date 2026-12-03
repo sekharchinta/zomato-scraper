@@ -1,0 +1,450 @@
+"""
+views/base_task_views.py
+Core Worker Task Engine: shared helpers (`get_active_scraper`, `extract_zomato_preloaded_state`,
+`check_batch_active`) and the OOP `BaseTask` pipeline (`RestaurantDetailsTask`,
+`RestaurantReviewsTask`, `RestaurantPipelineOrchestrator`).
+"""
+
+from abc import ABC, abstractmethod
+import json
+import logging
+import re
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from django.db import transaction
+from django.utils import timezone
+
+from config import Config
+from scraper import ZomatoScraper
+from scraper_app.models import RestaurantJob, RestaurantRecord, ScrapeBatch
+from scraper_app.views.parser_views import build_delivery_document
+
+logger = logging.getLogger("base_task")
+
+MAX_JOB_RETRIES = 3
+
+
+def extract_zomato_preloaded_state(html_text: str) -> Optional[Dict[str, Any]]:
+    """Extracts window.__PRELOADED_STATE__ JSON embedded inside Zomato HTML pages."""
+    if not html_text:
+        return None
+
+    patterns = [
+        r'window\.__PRELOADED_STATE__\s*=\s*JSON\.parse\((".*?")\);',
+        r"window\.__PRELOADED_STATE__\s*=\s*JSON\.parse\(('.*?')\);",
+        r"window\.__PRELOADED_STATE__\s*=\s*(\{.*?\});\s*(?:window\.|<\/script>)",
+    ]
+
+    for p in patterns:
+        m = re.search(p, html_text, re.DOTALL)
+        if not m:
+            continue
+        raw_val = m.group(1).strip()
+        if raw_val.startswith(('"', "'")):
+            try:
+                return json.loads(json.loads(raw_val))
+            except Exception:
+                pass
+        else:
+            try:
+                return json.loads(raw_val)
+            except Exception:
+                pass
+
+    return None
+
+
+def get_active_scraper() -> ZomatoScraper:
+    """Instantiate and initialize ZomatoScraper with a fresh CSRF token."""
+    scraper = ZomatoScraper(config=Config())
+    try:
+        scraper.ensure_csrf_token()
+    except Exception as exc:
+        logger.warning("Could not auto-refresh CSRF token: %s", exc)
+    return scraper
+
+
+def check_batch_active(batch_id: Any, task_desc: str = "") -> bool:
+    """Checks if a batch exists and has not been terminated."""
+    b_id_str = str(batch_id or "").strip()
+    if not b_id_str:
+        return True
+
+    batch = ScrapeBatch.objects.filter(requestid=b_id_str).first()
+    if not batch:
+        logger.info("[CHECK_STATE] Batch %s missing in PostgreSQL. Aborting '%s'.", b_id_str, task_desc)
+        return False
+    if batch.status == "terminated":
+        logger.info("[CHECK_STATE] Batch %s was terminated. Aborting '%s'.", b_id_str, task_desc)
+        return False
+    return True
+
+
+class BaseTask(ABC):
+    """Base class for worker tasks handling lifecycle checks, job stages, and upserts."""
+
+    task_name: str = "base_task"
+
+    def __init__(self, scraper_factory: Optional[Callable[[], Any]] = None) -> None:
+        self.scraper_factory = scraper_factory or get_active_scraper
+
+    def acquire_scraper(self, scraper: Optional[Any] = None) -> Any:
+        return scraper if scraper is not None else self.scraper_factory()
+
+    @staticmethod
+    def normalize_url_path(restaurant_url: str) -> str:
+        clean_path = re.sub(r"^https?://[^/]+", "", str(restaurant_url or "").strip())
+        if clean_path and not clean_path.startswith("/"):
+            clean_path = f"/{clean_path}"
+        return clean_path
+
+    @staticmethod
+    def get_current_celery_task_id() -> str:
+        try:
+            from celery import current_task
+
+            if current_task and getattr(current_task, "request", None):
+                return str(current_task.request.id or "")
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def load_batch_and_job(
+        batch_id: str,
+        job_record_id: Optional[int],
+        restaurant_url: str,
+        name: str = "",
+    ) -> Tuple[Optional[ScrapeBatch], Optional[RestaurantJob]]:
+        batch = ScrapeBatch.objects.filter(requestid=batch_id).first()
+        if not batch:
+            return None, None
+
+        job_record = RestaurantJob.objects.filter(id=job_record_id).first() if job_record_id else None
+        if not job_record and restaurant_url:
+            job_record = RestaurantJob.objects.filter(batch=batch, page_url=restaurant_url).first()
+        if not job_record:
+            job_record = RestaurantJob.objects.create(
+                batch=batch,
+                name=name or "Restaurant",
+                page_url=restaurant_url,
+                stage="pending",
+            )
+        return batch, job_record
+
+    @staticmethod
+    def verify_batch_active(batch: ScrapeBatch, task_desc: str = "") -> bool:
+        return check_batch_active(batch.requestid, task_desc)
+
+    @staticmethod
+    def update_job_stage(
+        job_record: RestaurantJob,
+        stage: str,
+        error_message: Optional[str] = None,
+        **extra_fields: Any,
+    ) -> None:
+        update_cols = ["stage", "updated_at"]
+        job_record.stage = stage
+        if error_message is not None:
+            job_record.error_message = error_message
+            update_cols.append("error_message")
+        for field_name, value in extra_fields.items():
+            setattr(job_record, field_name, value)
+            if field_name not in update_cols:
+                update_cols.append(field_name)
+        job_record.save(update_fields=update_cols)
+
+    @staticmethod
+    def upsert_restaurant_record(
+        batch: ScrapeBatch,
+        clean_path: str,
+        record_defaults: Dict[str, Any],
+    ) -> RestaurantRecord:
+        with transaction.atomic():
+            existing_records = list(
+                RestaurantRecord.objects.select_for_update()
+                .filter(requestid=batch, pageurl=clean_path)
+                .order_by("id")
+            )
+            if existing_records:
+                restaurant_record = existing_records[0]
+                if len(existing_records) > 1:
+                    RestaurantRecord.objects.filter(id__in=[r.id for r in existing_records[1:]]).delete()
+                for field, value in record_defaults.items():
+                    setattr(restaurant_record, field, value)
+                restaurant_record.save()
+                return restaurant_record
+
+            return RestaurantRecord.objects.create(
+                requestid=batch,
+                pageurl=clean_path,
+                **record_defaults,
+            )
+
+    @staticmethod
+    def sync_batch_progress(batch: ScrapeBatch) -> ScrapeBatch:
+        batch.refresh_from_db()
+        batch.completed_jobs = RestaurantJob.objects.filter(batch=batch, stage="completed").count()
+        batch.failed_jobs = RestaurantJob.objects.filter(batch=batch, stage="failed_all_retries").count()
+        batch.scraped_details = RestaurantRecord.objects.filter(requestid=batch).count()
+        batch.scraped_reviews = sum(
+            len(r.reviews) for r in RestaurantRecord.objects.filter(requestid=batch).only("reviews") if r.reviews
+        )
+
+        tot = batch.total_restaurants or 1
+        done_count = batch.completed_jobs + batch.failed_jobs
+        batch.progress = min(100, int((done_count / tot) * 100))
+        batch.save(
+            update_fields=[
+                "progress",
+                "completed_jobs",
+                "failed_jobs",
+                "scraped_details",
+                "scraped_reviews",
+                "updated_at",
+            ]
+        )
+        return batch
+
+    @abstractmethod
+    def execute(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+        """Executes this task unit and returns a structured result dict."""
+
+
+class RestaurantDetailsTask(BaseTask):
+    """Phase 1: fetches and verifies restaurant metadata/details."""
+
+    task_name = "restaurant_details_task"
+
+    def execute(
+        self,
+        job_record: RestaurantJob,
+        clean_path: str,
+        scraper: Any,
+        fallback_name: str = "",
+        max_retries: int = 3,
+    ) -> Dict[str, Any]:
+        from scraper_app.views import restaurant_views
+
+        self.update_job_stage(job_record, "processing_details")
+        restaurant_details_raw, fetched_id, res_name = restaurant_views.extract_restaurant_details(
+            restaurant_url=clean_path,
+            scraper=scraper,
+            max_retries=max_retries,
+        )
+
+        if not restaurant_details_raw:
+            self.update_job_stage(
+                job_record,
+                "details_failed",
+                error_message="Failed to fetch restaurant details from API and HTML fallback.",
+            )
+            return {
+                "status": "failed",
+                "stage": "details_failed",
+                "details": None,
+                "restaurant_id": job_record.restaurant_id,
+            }
+
+        restaurant_id = fetched_id or job_record.restaurant_id
+        chosen_name = res_name or job_record.name or fallback_name or "Restaurant"
+        if chosen_name.strip().lower() == "restaurant" and job_record.name and job_record.name.lower() != "restaurant":
+            chosen_name = job_record.name
+
+        extra: Dict[str, Any] = {"name": chosen_name}
+        if fetched_id:
+            extra["restaurant_id"] = fetched_id
+
+        self.update_job_stage(job_record, "details_done", **extra)
+        return {
+            "status": "success",
+            "stage": "details_done",
+            "details": restaurant_details_raw,
+            "restaurant_id": restaurant_id,
+        }
+
+
+class RestaurantReviewsTask(BaseTask):
+    """Phase 2: fetches and verifies customer reviews."""
+
+    task_name = "restaurant_reviews_task"
+
+    def execute(
+        self,
+        batch: ScrapeBatch,
+        job_record: RestaurantJob,
+        clean_path: str,
+        restaurant_id: Optional[int],
+        scraper: Any,
+        max_review_pages: Optional[int] = 10,
+    ) -> Dict[str, Any]:
+        from scraper_app.views import review_views
+
+        self.update_job_stage(job_record, "processing_reviews")
+        reviews_list: List[Dict[str, Any]] = []
+
+        if restaurant_id and (max_review_pages is None or max_review_pages > 0):
+            try:
+                reviews_list = review_views.extract_restaurant_reviews(
+                    restaurant_id=restaurant_id,
+                    page_url=clean_path,
+                    max_review_pages=max_review_pages,
+                    scraper=scraper,
+                    batch_requestid=batch.requestid,
+                    job_record=job_record,
+                )
+            except Exception as rev_exc:
+                self.update_job_stage(job_record, "reviews_failed", error_message=str(rev_exc))
+                raise
+
+        return {"status": "success", "reviews": reviews_list}
+
+
+class RestaurantPipelineOrchestrator(BaseTask):
+    """
+    Executes a restaurant job according to its status:
+    - `reviews` / `reviews_failed` (with known restaurant_id): skips details and resumes reviews.
+    - Otherwise: runs details -> reviews -> delivery parsing -> PostgreSQL upsert.
+    """
+
+    task_name = "restaurant_pipeline_orchestrator"
+
+    def __init__(
+        self,
+        scraper_factory: Optional[Callable[[], Any]] = None,
+        post_completion_callback: Optional[Callable[[ScrapeBatch], int]] = None,
+    ) -> None:
+        super().__init__(scraper_factory=scraper_factory)
+        self.details_task = RestaurantDetailsTask(scraper_factory=self.scraper_factory)
+        self.reviews_task = RestaurantReviewsTask(scraper_factory=self.scraper_factory)
+        self.post_completion_callback = post_completion_callback
+
+    def execute(
+        self,
+        batch_id: str,
+        job_record_id: int,
+        restaurant_url: str,
+        name: str = "",
+        city: str = "",
+        location: str = "",
+        max_review_pages: Optional[int] = 10,
+        resume_stage: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        celery_task_id = self.get_current_celery_task_id()
+        scraper = self.acquire_scraper()
+
+        batch, job_record = self.load_batch_and_job(
+            batch_id=batch_id,
+            job_record_id=job_record_id,
+            restaurant_url=restaurant_url,
+            name=name,
+        )
+        if not batch or not job_record:
+            logger.error("[BASE_TASK] Batch %s does not exist. Aborting.", batch_id)
+            return {"status": "cancelled", "message": "Batch was deleted or cancelled."}
+
+        if not self.verify_batch_active(batch, f"Pipeline execution for {restaurant_url}"):
+            self.update_job_stage(job_record, "terminated")
+            return {"status": "terminated", "job_id": job_record.id}
+
+        update_cols = ["started_at", "updated_at"]
+        if celery_task_id:
+            job_record.celery_task_id = celery_task_id
+            update_cols.append("celery_task_id")
+        if not job_record.started_at:
+            job_record.started_at = timezone.now()
+        job_record.save(update_fields=update_cols)
+
+        clean_path = self.normalize_url_path(restaurant_url)
+        restaurant_details_raw: Optional[Dict[str, Any]] = None
+        restaurant_id: Optional[int] = job_record.restaurant_id
+
+        should_skip_details = (resume_stage in ("reviews", "reviews_failed", "details_done")) and bool(restaurant_id)
+        if not should_skip_details:
+            details_res = self.details_task.execute(
+                job_record=job_record,
+                clean_path=clean_path,
+                scraper=scraper,
+                fallback_name=name,
+                max_retries=3,
+            )
+            if details_res["status"] != "success":
+                return {"status": "failed", "stage": details_res["stage"], "job_id": job_record.id}
+            restaurant_details_raw = details_res["details"]
+            restaurant_id = details_res["restaurant_id"]
+
+        reviews_res = self.reviews_task.execute(
+            batch=batch,
+            job_record=job_record,
+            clean_path=clean_path,
+            restaurant_id=restaurant_id,
+            scraper=scraper,
+            max_review_pages=max_review_pages,
+        )
+        reviews_list = reviews_res["reviews"]
+
+        delivery_doc = build_delivery_document(
+            restaurant_id=restaurant_id or job_record.id,
+            detail_data=restaurant_details_raw or {},
+            reviews_data={"reviews": reviews_list},
+            city=city,
+            location=location,
+        ) or {}
+
+        raw_combined_payload = {
+            "restaurant_details": restaurant_details_raw or {},
+            "reviews": reviews_list,
+            "page_url": clean_path,
+            "scraped_at": timezone.localtime().isoformat(),
+        }
+
+        final_doc_name = delivery_doc.get("name") or job_record.name or name or "Restaurant"
+        if final_doc_name.strip().lower() == "restaurant" and job_record.name and job_record.name.lower() != "restaurant":
+            final_doc_name = job_record.name
+
+        record_defaults = {
+            "restaurant_id": restaurant_id,
+            "name": final_doc_name,
+            "city": city,
+            "location": location,
+            "address": delivery_doc.get("address", ""),
+            "phone_number": delivery_doc.get("phone_numbers", ""),
+            "timing": delivery_doc.get("timing", ""),
+            "rating": delivery_doc.get("rating", ""),
+            "votes": delivery_doc.get("votes") or 0,
+            "cuisines": delivery_doc.get("cuisines", ""),
+            "costof_two": delivery_doc.get("average_cost_for_two") or delivery_doc.get("cost_for_two", ""),
+            "canonical_url": delivery_doc.get("canonical_url", ""),
+            "total_reviews": len(reviews_list),
+            "reviews": reviews_list,
+            "raw_data": raw_combined_payload,
+            "delivery_document": delivery_doc,
+        }
+
+        restaurant_record = self.upsert_restaurant_record(
+            batch=batch,
+            clean_path=clean_path,
+            record_defaults=record_defaults,
+        )
+
+        self.update_job_stage(job_record, "completed", completed_at=timezone.now())
+        batch = self.sync_batch_progress(batch)
+
+        if self.post_completion_callback:
+            self.post_completion_callback(batch)
+
+        logger.info(
+            "[BASE_TASK] Completed job %d (%s) -> zomato_restaurants ID=%s (Progress: %d%%)",
+            job_record.id,
+            clean_path,
+            restaurant_record.id,
+            batch.progress,
+        )
+
+        return {
+            "status": "success",
+            "job_id": job_record.id,
+            "restaurant_id": restaurant_id,
+            "restaurant_record_id": restaurant_record.id,
+            "reviews_count": len(reviews_list),
+        }

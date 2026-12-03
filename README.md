@@ -75,10 +75,11 @@ flowchart TD
 ### 1. Clone & Setup Virtual Environment
 ```bash
 git clone https://github.com/sekharchinta/zomato-scraper.git
-cd zomato-scraper
+cd Zomato_rq
 
 python3 -m venv venv
 source venv/bin/activate
+pip install --upgrade pip
 pip install -r requirements.txt
 
 cd frontend && npm install && cd ..
@@ -88,7 +89,7 @@ cd frontend && npm install && cd ..
 ```bash
 cp .env.example .env
 ```
-Configure PostgreSQL (`zomato-scraper`, schema `zomato`), Redis DB `1`, `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, and optional Slack / LAN origin overrides (`EXTRA_ALLOWED_HOSTS`, `EXTRA_CORS_ORIGINS`, `EXTRA_CSRF_ORIGINS`).
+Configure PostgreSQL (`zomato-scraper`, schema `zomato`), Redis DB `1` (and Celery broker/result DBs `3`/`4`), `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, and optional Slack / LAN origin overrides (`EXTRA_ALLOWED_HOSTS`, `EXTRA_CORS_ORIGINS`, `EXTRA_CSRF_ORIGINS`).
 
 ### 3. Setup PostgreSQL Database & Migrate
 ```sql
@@ -97,25 +98,28 @@ CREATE DATABASE "zomato-scraper";
 CREATE SCHEMA IF NOT EXISTS zomato;
 ```
 ```bash
-./commands/migrate.sh
+cd backend && ../venv/bin/python manage.py migrate
 ```
 
 ---
 
 ## Running the Platform
 
-Run the services in separate terminals (with `/home/sekhar/Gamyam/zomato/venv` activated):
+Run the services in separate terminals (with `/home/sekhar/Gamyam/Zomato_rq/venv` activated, or calling `../venv/bin/...` from `backend/`):
 
 | Terminal | Command | Endpoint / Role |
 | :--- | :--- | :--- |
-| **1. Backend API** | `./commands/run_server.sh` | `http://127.0.0.1:8000` (API + Django Admin `/admin`) |
-| **2. Isolated Workers** | `cd backend && ../venv/bin/python manage.py run_workers --workers 6` | Dynamic per-user `UserWorkerPool` supervisor (`--workers-per-user 3`, `--max-total-workers 24`) |
-| **3. RQ Monitor** | `./commands/run_rq_dashboard.sh` | `http://127.0.0.1:9181` (Live Redis DB 1 queues & jobs) |
-| **4. Frontend (Dev)** | `./commands/run_frontend.sh` | `http://localhost:5173` (Vite dev server with `/api` & `/admin` proxy) |
+| **1. Backend API** | `cd backend && ../venv/bin/python manage.py runserver 0.0.0.0:8000` | `http://127.0.0.1:8000` (API + Django Admin `/admin`) |
+| **2. Extraction Worker** | `cd worker && ../venv/bin/python -m worker_app.run --role extraction --workers 2` | Standalone (`worker/`) dedicated to `zomato_extraction` (`extract_urls_task`) |
+| **3. Restaurant Worker** | `cd worker && ../venv/bin/python -m worker_app.run --role restaurant --workers 6` | Standalone (`worker/`) dedicated to `zomato` (`process_restaurant_task`) |
+| **4. Scheduler Worker** | `cd worker && ../venv/bin/python -m worker_app.run --role scheduler --workers 2` | Standalone (`worker/`) dedicated to `zomato_scheduler` (Beat `run_fair_feeder` & `recover_failed`) |
+| **5. Celery Beat** | `cd backend && ../venv/bin/celery -A zomato_scraper beat --loglevel=info` | Periodic `fair-feeder` (1 min) & `recover-failed-jobs` (5 min) |
+| **6. Flower Monitor** | `cd backend && ../venv/bin/celery -A zomato_scraper flower --port=5555` | `http://127.0.0.1:5555` (Live Celery workers & tasks) |
+| **7. Frontend (Dev)** | `cd frontend && npm run dev` | `http://localhost:5173` (Vite dev server with `/api` & `/admin` proxy) |
 
 For production bundle serving directly via Django:
 ```bash
-./commands/build_frontend.sh
+cd frontend && npm run build
 ```
 
 ---
@@ -126,41 +130,73 @@ Because Google Identity Services restricts plain HTTP OAuth logins to `localhost
 1. Ensure OpenSSH server is running on the host (`sudo apt install -y openssh-server && sudo systemctl enable --now ssh && sudo ufw allow 22/tcp`).
 2. From the teammate's laptop on the same Wi-Fi, forward ports locally:
    ```bash
-   ssh -N -L 5173:localhost:5173 -L 9181:localhost:9181 <linux_username>@<host_wifi_ip>
+   ssh -N -L 5173:localhost:5173 -L 5555:localhost:5555 <linux_username>@<host_wifi_ip>
    ```
-3. Open `http://localhost:5173` (Dashboard) and `http://localhost:9181` (RQ Monitor) in the teammate's browser.
+3. Open `http://localhost:5173` (Dashboard) and `http://localhost:5555` (Flower) in the teammate's browser.
 
 ---
 
 ## Repository Structure
 
 ```text
-zomato/
+Zomato_rq/
+├── venv/                            # Shared project Python virtual environment
+├── requirements.txt                 # Shared Python requirements (Django, Celery, Beat, Flower, etc.)
+├── worker/                          # 100% pure-Celery worker package (zero business logic / DB / Django dependency)
+│   ├── docker-compose.worker.yml    # Deploy worker nodes remotely using shared zomato-scraper image
+│   ├── requirements.txt             # celery[redis], redis, requests, tzdata
+│   └── worker_app/                  # Pulls Redis queue jobs -> POSTs to backend /api/internal/worker/* with retries
 ├── backend/
 │   ├── manage.py
 │   ├── config.py
 │   ├── scraper.py
-│   ├── zomato_scraper/              # Settings (CORS, CSRF, PostgreSQL, Redis), URLs, Test Runner
+│   ├── zomato_scraper/              # Settings (CORS, CSRF, PostgreSQL, Redis, Celery, IST), URLs, Celery app
 │   ├── scraper_app/
-│   │   ├── auth_views.py            # Google OAuth 2.0 JWT verification & Django session auth
-│   │   ├── views.py                 # Multi-tenant REST APIs, CSV export, CSRF endpoint
+│   │   ├── admin.py                 # Django Admin + Superuser PeriodicTasks (`Jobs Limit Per Run`)
+│   │   ├── beat_scheduler.py        # ZomatoDatabaseScheduler (preserves Admin PeriodicTask edits)
 │   │   ├── models.py                # ScrapeBatch, RestaurantJob, RestaurantRecord, LatLongData, UserProfile
-│   │   ├── producers/producer.py    # UserProducer & batch dispatch/advancement
-│   │   ├── tasks/                   # UserURLExtractor, restaurant_extractor, review_extractor, location_extractor
-│   │   └── workers/                 # FairQueue, UserWorkerPool, MultiUserWorkerSupervisor, FailedJobsHandler
+│   │   ├── tasks.py                 # Shared logic + Celery tasks: extract_urls, process_restaurant, run_fair_feeder, recover_failed
+│   │   └── views/                   # Modular DRF APIs, internal_worker_views.py, FairQueue, FailedJobsHandler, BaseTask
 │   └── tests/                       # Django API/auth/pipeline tests & scraper unit tests
 ├── frontend/                        # React SPA (Vite, Tailwind CSS, Lucide React)
-├── commands/                        # Lifecycle scripts (run_server, run_workers, run_rq_dashboard, run_tests, etc.)
-├── .env.example
-└── requirements.txt
+├── Dockerfile
+├── docker-compose.yml
+└── .env
 ```
 
 ---
 
 ## Running Automated Tests
 
-Run the entire automated test suite across Django APIs, Google OAuth, Slack Alerts, Multi-Tenant Isolation, Dynamic Per-User Queues, Isolated Worker Pools, and Core Scraper Engine:
+Run the entire automated test suite across Django APIs, Google OAuth, Slack Alerts, Multi-Tenant Isolation, Dynamic Fair Queues, Periodic Tasks Admin, IST Timezone, and Core Scraper Engine:
 
 ```bash
-./commands/run_tests.sh
+cd backend && ../venv/bin/python manage.py test tests -v 2
 ```
+
+---
+
+## Connecting Local pgAdmin 4 to Docker PostgreSQL
+
+Docker `zomato-postgres` is bound to `127.0.0.1:5433:5432` (to avoid conflicting with local host PostgreSQL on `5432`):
+
+1. Start/recreate Docker Postgres:
+   ```bash
+   sudo docker compose up -d --force-recreate postgres
+   ```
+2. In **pgAdmin 4** -> **Register -> Server**:
+   - **Host**: `127.0.0.1`
+   - **Port**: `5433`
+   - **Maintenance database**: `zomato-scraper` (or `POSTGRES_DB` from `.env`)
+   - **Username / Password**: `POSTGRES_USER` / `POSTGRES_PASSWORD` from `.env`
+3. Verify schema `zomato` tables (`zomato_batches`, `zomato_jobs`, `zomato_restaurants`, `latlong_data`) in **Query Tool**:
+   ```sql
+   SELECT requestid, city, location, status, total_restaurants, completed_jobs, failed_jobs, progress, extraction_task_id
+   FROM zomato.zomato_batches ORDER BY created_at DESC LIMIT 10;
+
+   SELECT stage, COUNT(*) AS total, COUNT(*) FILTER (WHERE celery_task_id <> '') AS queued_in_redis
+   FROM zomato.zomato_jobs GROUP BY stage ORDER BY total DESC;
+
+   SELECT id, requestid, restaurant_id, name, city, rating, total_reviews, scraped_at
+   FROM zomato.zomato_restaurants ORDER BY id DESC LIMIT 25;
+   ```

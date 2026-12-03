@@ -1,55 +1,52 @@
 """
 tests/test_isolated_per_user_pipeline.py
 
-End-to-End Verification for Isolated Per-User Concurrent Pipelines:
-1. UserProducer: Scoped batch dispatch, URL pushing, and user-isolated batch advancement.
-2. FairQueue (isolated=True): Dedicated workers never pop another user's jobs.
+End-to-End Verification for Multi-User Concurrent Pipeline on Celery + Redis + Beat:
+1. UserProducer: Scoped per-user batch advancement (User A advancing skips User B's queued batch).
+2. Bounded Fair-Feeder: Interleaves multiple users' pending DB jobs fairly into 'zomato'.
 3. UserURLExtractor: Concurrent per-user URL discovery with separate ZomatoScraper sessions.
-4. FailedJobsHandler: Dynamic 'user_<id>' queue resolution and user-scoped recovery.
-5. MultiUserWorkerSupervisor + UserWorkerPool: Real OS worker process pools spawned
-   concurrently per user, executing exclusively their user's jobs with disjoint PIDs,
-   followed by automatic worker shutdown and Redis queue deletion.
+4. FailedJobsHandler: Scoped recovery and max-3-retries enforcement.
+5. Celery Task Retry: process_restaurant_task retries max 3 times, then writes fallback & settles batch.
+6. Celery Beat Triggers: run_fair_feeder & recover_failed_restaurant_jobs configured and executable.
+7. Batch-Scoped Clear & No Double-Enqueue: clear_batch_from_zomato_queue preserves sibling batches.
 """
 
-import os
 import threading
-import time
 from unittest.mock import MagicMock, patch
 
-import django_rq
+from django.conf import settings
 from django.contrib.auth.models import User
-from django.test import TransactionTestCase
+from django.test import TransactionTestCase, override_settings
 from redis import Redis
-from rq.registry import FailedJobRegistry
 
-from scraper_app.models import RestaurantJob, ScrapeBatch, UserProfile
-from scraper_app.producers.producer import UserProducer
-from scraper_app.tasks.url_extractor import UserURLExtractor
-from scraper_app.workers.failed_jobs import FailedJobsHandler
-from scraper_app.workers.fair_queue import (
-    ACTIVE_USERS_KEY,
-    GLOBAL_QUEUES_KEY,
-    FairQueue,
+from scraper_app.models import RestaurantJob, RestaurantRecord, ScrapeBatch, UserProfile
+from scraper_app.tasks import (
+    process_restaurant_task,
+    recover_failed_restaurant_jobs,
+    run_fair_feeder,
 )
-from scraper_app.workers.worker import MultiUserWorkerSupervisor
-
-
-def concurrent_worker_pid_task(redis_result_key: str, label: str) -> str:
-    """Real picklable RQ task executed by spawned UserWorkerPool child OS processes."""
-    conn = django_rq.get_connection("zomato")
-    pid = os.getpid()
-    conn.rpush(redis_result_key, f"{label}:{pid}")
-    time.sleep(0.05)
-    return f"{label}:{pid}"
-
-
-def failing_sample_task(batch_id: str = "", job_record_id: int = 0) -> None:
-    raise RuntimeError("Simulated scrape failure for retry test")
+from scraper_app.views.failed_jobs_views import MAX_JOB_RETRIES, FailedJobsHandler
+from scraper_app.views.fair_queue_views import (
+    FAIR_CURSOR_KEY,
+    FairQueue,
+    clear_batch_from_zomato_queue,
+    feed_zomato_queue,
+    get_celery_broker_connection,
+    get_redis_connection,
+)
+from scraper_app.views.producer_views import (
+    UserProducer,
+    dispatch_scrape_request,
+    push_urls_to_queue,
+    start_queued_batch,
+)
+from scraper_app.views.url_extraction_views import UserURLExtractor
 
 
 class TestIsolatedPerUserPipeline(TransactionTestCase):
     def setUp(self):
-        self.conn: Redis = django_rq.get_connection("zomato")
+        self.conn: Redis = get_redis_connection()
+        self.broker_conn: Redis = get_celery_broker_connection()
         self._cleanup_redis()
 
         User.objects.filter(username__in=["iso_alice", "iso_bob"]).delete()
@@ -65,11 +62,12 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
     def _cleanup_redis(self):
         if int(self.conn.connection_pool.connection_kwargs.get("db", 1)) != 1:
             self.conn.flushdb()
-            return
-        for uid in [getattr(getattr(self, "user_a", None), "id", None), getattr(getattr(self, "user_b", None), "id", None)]:
-            if uid:
-                FairQueue.delete_user_queue(self.conn, uid)
-        self.conn.delete("test:iso:results_a", "test:iso:results_b")
+        if int(self.broker_conn.connection_pool.connection_kwargs.get("db", 3)) not in (1, 3, 4):
+            self.broker_conn.flushdb()
+        else:
+            FairQueue.resolve_queue("zomato", broker_connection=self.broker_conn).empty()
+            FairQueue.resolve_queue("zomato_extraction", broker_connection=self.broker_conn).empty()
+            self.conn.delete(FAIR_CURSOR_KEY)
 
     def test_01_user_producer_isolation_and_scoped_batch_advancement(self):
         """UserProducer completing User A's batch must advance ONLY User A's queued batch, never User B's."""
@@ -93,7 +91,6 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
             status="queued",
         )
 
-        # Even if User B's queued batch was created earlier or concurrently, User A advancing must skip User B
         ScrapeBatch.objects.filter(pk=batch_b_queued.pk).update(created_at=batch_a_next.created_at)
 
         next_started = prod_a.complete_or_terminate_batch_and_advance(batch_a_active, status="completed")
@@ -102,54 +99,60 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
 
         batch_a_next.refresh_from_db()
         batch_b_queued.refresh_from_db()
-        self.assertEqual(batch_a_next.status, "extracting_urls")
+        self.assertEqual(batch_a_next.status, "processing_restaurants")
         self.assertEqual(batch_b_queued.status, "queued")
 
-        # Verify the job was pushed strictly into User A's queue
-        q_a = FairQueue.for_user(self.user_a, connection=self.conn)
-        q_b = FairQueue.for_user(self.user_b, connection=self.conn)
-        self.assertEqual(q_a.count, 1)
-        self.assertEqual(q_b.count, 0)
+        q_ext = FairQueue.resolve_queue("zomato_extraction", broker_connection=self.broker_conn)
+        self.assertEqual(q_ext.count, 1)
+        _, msg_kwargs = q_ext.get_queued_messages()[0]
+        self.assertEqual(str(msg_kwargs.get("batch_id")), str(batch_a_next.requestid))
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch_a_next.requestid)
 
-    def test_02_isolated_dequeue_prevents_cross_user_job_stealing(self):
-        """Workers with isolated=True pop ONLY from their assigned user queue, never from another user."""
-        q_a_iso = FairQueue.for_user(self.user_a, connection=self.conn, isolated=True)
-        q_b_iso = FairQueue.for_user(self.user_b, connection=self.conn, isolated=True)
+    def test_02_fair_feeder_interleaves_multi_user_jobs_in_single_queue(self):
+        """Bounded Fair-Feeder interleaves User A & User B into 'zomato' while keeping excess pending in DB."""
+        batch_a = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="A",
+            status="processing_restaurants",
+        )
+        batch_b = ScrapeBatch.objects.create(
+            user=self.user_b,
+            city="Mumbai",
+            location="B",
+            status="processing_restaurants",
+        )
 
-        batch_a = ScrapeBatch.objects.create(user=self.user_a, city="Hyderabad", location="A")
-        batch_b = ScrapeBatch.objects.create(user=self.user_b, city="Mumbai", location="B")
+        for idx in range(24):
+            RestaurantJob.objects.create(
+                batch=batch_a,
+                name=f"A-{idx}",
+                page_url=f"https://www.zomato.com/hyd/a-{idx}/info",
+                stage="pending",
+            )
+            RestaurantJob.objects.create(
+                batch=batch_b,
+                name=f"B-{idx}",
+                page_url=f"https://www.zomato.com/bom/b-{idx}/info",
+                stage="pending",
+            )
 
-        q_a_iso.enqueue_many([
-            q_a_iso.prepare_data(concurrent_worker_pid_task, args=("test:iso:results_a", "A"), kwargs={"batch_id": str(batch_a.requestid)})
-        ])
-        q_b_iso.enqueue_many([
-            q_b_iso.prepare_data(concurrent_worker_pid_task, args=("test:iso:results_b", "B"), kwargs={"batch_id": str(batch_b.requestid)}),
-            q_b_iso.prepare_data(concurrent_worker_pid_task, args=("test:iso:results_b", "B"), kwargs={"batch_id": str(batch_b.requestid)}),
-        ])
+        res = feed_zomato_queue(connection=self.conn, broker_connection=self.broker_conn)
+        self.assertEqual(res["active_users"], 2)
+        self.assertEqual(res["fed_jobs"], 40)
 
-        # User A's isolated worker pops User A's 1 job
-        pop1 = FairQueue.dequeue_any([q_a_iso], timeout=0, connection=self.conn)
-        self.assertIsNotNone(pop1)
-        self.assertEqual(pop1[1].name, q_a_iso.name)
+        q_root = FairQueue.resolve_queue("zomato", broker_connection=self.broker_conn)
+        self.assertEqual(q_root.count, 40)
+        self.assertEqual(RestaurantJob.objects.filter(batch=batch_a, celery_task_id="").count(), 4)
+        self.assertEqual(RestaurantJob.objects.filter(batch=batch_b, celery_task_id="").count(), 4)
 
-        # Next pop by User A's isolated worker MUST return None (even though User B still has 2 jobs!)
-        pop2 = FairQueue.dequeue_any([q_a_iso], timeout=0, connection=self.conn)
-        self.assertIsNone(pop2)
-        self.assertEqual(q_b_iso.count, 2)
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch_a.requestid)
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch_b.requestid)
 
-        # User B's isolated worker pops both of User B's jobs cleanly
-        pop_b1 = FairQueue.dequeue_any([q_b_iso], timeout=0, connection=self.conn)
-        pop_b2 = FairQueue.dequeue_any([q_b_iso], timeout=0, connection=self.conn)
-        self.assertIsNotNone(pop_b1)
-        self.assertIsNotNone(pop_b2)
-        self.assertEqual(pop_b1[1].name, q_b_iso.name)
-        self.assertEqual(pop_b2[1].name, q_b_iso.name)
-        self.assertEqual(q_b_iso.count, 0)
-
-    def test_03_concurrent_user_url_extractors_isolated_sessions_and_queues(self):
-        """User A and User B UserURLExtractors run concurrently in separate threads with isolated scrapers."""
-        batch_a = ScrapeBatch.objects.create(user=self.user_a, city="Hyderabad", location="Banjara Hills", location_key="hyd_bh")
-        batch_b = ScrapeBatch.objects.create(user=self.user_b, city="Bengaluru", location="Indiranagar", location_key="blr_ind")
+    def test_03_concurrent_user_url_extractors_isolated_sessions_and_single_queue(self):
+        """User A and User B UserURLExtractors run concurrently in separate threads and feed into 'zomato'."""
+        batch_a = ScrapeBatch.objects.create(user=self.user_a, city="Hyderabad", location="Banjara Hills")
+        batch_b = ScrapeBatch.objects.create(user=self.user_b, city="Bengaluru", location="Indiranagar")
 
         def make_fake_scraper(city_label, rest_slug):
             scraper = MagicMock()
@@ -170,7 +173,13 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
             resp.json.return_value = {
                 "sections": {
                     "SECTION_SEARCH_RESULT": [
-                        {"info": {"resId": 101 if city_label == "Hyderabad" else 202, "name": f"{city_label} Kitchen", "url": f"https://www.zomato.com{rest_slug}"}}
+                        {
+                            "info": {
+                                "resId": 101 if city_label == "Hyderabad" else 202,
+                                "name": f"{city_label} Kitchen",
+                                "url": f"https://www.zomato.com{rest_slug}",
+                            }
+                        }
                     ],
                     "SECTION_SEARCH_META_INFO": {"searchMetaData": {"hasMore": False, "totalResults": 1}},
                 }
@@ -201,15 +210,14 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
                     city=city_name,
                     locations_list=[{"entity_title": loc_name, "latitude": 17.41, "longitude": 78.44}],
                     location_raw=loc_name,
-                    location_key=batch_obj.location_key,
                     location_title=loc_name,
                     max_pages=1,
                 )
             except Exception as exc:
                 errors.append(exc)
 
-        with patch("scraper_app.tasks.url_extractor.get_active_scraper", side_effect=fake_get_active_scraper), \
-             patch("scraper_app.tasks.url_extractor.fetch_city_html_fallback", return_value=[]):
+        with patch("scraper_app.views.url_extraction_views.get_active_scraper", side_effect=fake_get_active_scraper), \
+             patch("scraper_app.views.url_extraction_views.fetch_city_html_fallback", return_value=[]):
             t_a = threading.Thread(target=run_extractor, args=(self.user_a, batch_a, "Hyderabad", "Banjara Hills"))
             t_b = threading.Thread(target=run_extractor, args=(self.user_b, batch_b, "Bengaluru", "Indiranagar"))
             t_a.start()
@@ -220,176 +228,194 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
         self.assertEqual(errors, [])
         self.assertEqual(results[self.user_a.id]["status"], "success")
         self.assertEqual(results[self.user_b.id]["status"], "success")
-        self.assertEqual(results[self.user_a.id]["dispatch"]["queue"], f"user_{self.user_a.id}")
-        self.assertEqual(results[self.user_b.id]["dispatch"]["queue"], f"user_{self.user_b.id}")
-        self.assertEqual(RestaurantJob.objects.filter(batch=batch_a).count(), 1)
-        self.assertEqual(RestaurantJob.objects.filter(batch=batch_b).count(), 1)
+        self.assertIsNone(results[self.user_a.id]["dispatch"])
+        self.assertIsNone(results[self.user_b.id]["dispatch"])
+        self.assertEqual(RestaurantJob.objects.filter(batch=batch_a, celery_task_id="").count(), 1)
+        self.assertEqual(RestaurantJob.objects.filter(batch=batch_b, celery_task_id="").count(), 1)
 
-    def test_04_failed_jobs_handler_scoped_to_dynamic_user_queues(self):
-        """FailedJobsHandler resolves 'user_<id>' without KeyError and isolates recovery per user."""
-        q_a = FairQueue.for_user(self.user_a, connection=self.conn)
-        q_b = FairQueue.for_user(self.user_b, connection=self.conn)
+        q_root = FairQueue.resolve_queue("zomato", broker_connection=self.broker_conn)
+        self.assertEqual(q_root.count, 0)
 
-        batch_a = ScrapeBatch.objects.create(user=self.user_a, city="Hyderabad", location="A")
-        batch_b = ScrapeBatch.objects.create(user=self.user_b, city="Mumbai", location="B")
+        beat_res = run_fair_feeder.apply().get()
+        self.assertEqual(beat_res["feeder"]["status"], "fed")
+        self.assertEqual(beat_res["feeder"]["fed_jobs"], 2)
+        self.assertEqual(q_root.count, 2)
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch_a.requestid)
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch_b.requestid)
+
+    def test_04_failed_jobs_handler_scoped_on_single_queue(self):
+        """FailedJobsHandler scopes recovery by batch_id and leaves other batches untouched."""
+        batch_a = ScrapeBatch.objects.create(user=self.user_a, city="Hyderabad", location="A", total_restaurants=1)
+        batch_b = ScrapeBatch.objects.create(user=self.user_b, city="Mumbai", location="B", total_restaurants=1)
         job_rec_a = RestaurantJob.objects.create(batch=batch_a, name="Rest A", page_url="/a/info", stage="details_failed")
         job_rec_b = RestaurantJob.objects.create(batch=batch_b, name="Rest B", page_url="/b/info", stage="details_failed")
 
-        rq_job_a = q_a.enqueue(failing_sample_task, batch_id=str(batch_a.requestid), job_record_id=job_rec_a.id)
-        rq_job_b = q_b.enqueue(failing_sample_task, batch_id=str(batch_b.requestid), job_record_id=job_rec_b.id)
-
-        # Pop and place directly into each queue's FailedJobRegistry
-        q_a.remove(rq_job_a)
-        q_b.remove(rq_job_b)
-        reg_a = FailedJobRegistry(queue=q_a)
-        reg_b = FailedJobRegistry(queue=q_b)
-        reg_a.add(rq_job_a, ttl=500, exc_string="boom A")
-        reg_b.add(rq_job_b, ttl=500, exc_string="boom B")
-
-        handler_a = FailedJobsHandler(queues=[q_a.name])
-        self.assertEqual(handler_a.get_failed_counts()[q_a.name], 1)
-        res = handler_a.process_failed_jobs()
+        handler = FailedJobsHandler(queues=["zomato"])
+        self.assertEqual(handler.get_failed_counts()["zomato"], 2)
+        res = handler.process_failed_jobs_for_batch(batch_id=str(batch_a.requestid))
 
         self.assertEqual(res["requeued_count"], 1)
-        self.assertEqual(reg_a.count, 0)
-        self.assertEqual(reg_b.count, 1)  # User B's failed registry remains untouched
-        reg_b.remove(rq_job_b)
+        self.assertEqual(handler.get_failed_counts()["zomato"], 1)  # Only User B's failed job remains
 
-    def test_05_multi_user_worker_supervisor_spawns_separate_os_pools_concurrently(self):
-        """
-        Real OS multiprocessing test:
-        Spawns separate UserWorkerPool OS processes for User A and User B simultaneously,
-        executes jobs in parallel with disjoint worker PIDs, and auto-deletes both user queues.
-        """
-        res_key_a = "test:iso:results_a"
-        res_key_b = "test:iso:results_b"
-        q_a = FairQueue.for_user(self.user_a, connection=self.conn)
-        q_b = FairQueue.for_user(self.user_b, connection=self.conn)
+        job_rec_a.refresh_from_db()
+        job_rec_b.refresh_from_db()
+        self.assertEqual(job_rec_a.stage, "pending")
+        self.assertEqual(job_rec_a.retries_count, 0)
+        self.assertTrue(job_rec_a.secondary_attempt_done)
+        self.assertEqual(job_rec_b.stage, "details_failed")
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch_a.requestid)
 
-        for i in range(4):
-            q_a.enqueue(concurrent_worker_pid_task, res_key_a, f"A{i}")
-            q_b.enqueue(concurrent_worker_pid_task, res_key_b, f"B{i}")
-
-        supervisor = MultiUserWorkerSupervisor(
-            workers=4,
-            workers_per_user=2,
-            fallback_workers=0,
-            max_total_workers=10,
-            burst=True,
-            idle_grace_cycles=0,
+    def test_05_celery_task_max_3_retries_and_fallback(self):
+        """Phase 1 retries 3x -> pushes to zomato_failed; Beat recovers -> Phase 2 retries 3x -> failed_all_retries."""
+        self.assertEqual(MAX_JOB_RETRIES, 3)
+        self.broker_conn.delete("zomato_failed")
+        batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Jubilee Hills",
+            total_restaurants=1,
+            status="processing_restaurants",
+        )
+        job = RestaurantJob.objects.create(
+            batch=batch,
+            restaurant_id=445566,
+            name="Retry Test Grill",
+            page_url="/hyderabad/retry-test-grill/info",
+            stage="pending",
         )
 
-        try:
-            supervisor.spawn_workers()
-            # Separate dedicated UserWorkerPools must exist for BOTH users simultaneously
-            self.assertIn(q_a.name, supervisor.user_pools)
-            self.assertIn(q_b.name, supervisor.user_pools)
-            self.assertEqual(len(supervisor.user_pools[q_a.name].processes), 2)
-            self.assertEqual(len(supervisor.user_pools[q_b.name].processes), 2)
+        observed_countdowns = []
+        orig_retry = process_restaurant_task.retry
 
-            supervisor.run_supervisor_loop()
-        finally:
-            try:
-                supervisor.shutdown()
-            except Exception:
-                pass
+        def capture_retry(*args, **kwargs):
+            observed_countdowns.append(kwargs.get("countdown"))
+            kwargs["countdown"] = 0
+            return orig_retry(*args, **kwargs)
 
-        # Verify all 4 jobs completed for each user
-        raw_a = [x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in self.conn.lrange(res_key_a, 0, -1)]
-        raw_b = [x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in self.conn.lrange(res_key_b, 0, -1)]
-        self.assertEqual(len(raw_a), 4)
-        self.assertEqual(len(raw_b), 4)
+        task_kwargs = {
+            "batch_id": str(batch.requestid),
+            "job_record_id": job.id,
+            "restaurant_url": job.page_url,
+            "name": job.name,
+            "city": batch.city,
+            "location": batch.location,
+        }
 
-        # Verify strictly separate OS PIDs processed User A vs User B!
-        pids_a = {entry.split(":")[1] for entry in raw_a}
-        pids_b = {entry.split(":")[1] for entry in raw_b}
-        self.assertTrue(pids_a.isdisjoint(pids_b), f"Expected disjoint worker PIDs, got A={pids_a}, B={pids_b}")
+        # Phase 1: fails 3 retries -> sets stage='details_failed' & pushes to zomato_failed
+        with patch("scraper_app.tasks.get_active_scraper", return_value=MagicMock()), \
+             patch("scraper_app.views.restaurant_views.extract_restaurant_details", return_value=(None, None, "")), \
+             patch("scraper_app.alerts.send_slack_message", return_value=(True, "ok")), \
+             patch.object(process_restaurant_task, "retry", side_effect=capture_retry):
+            res1 = process_restaurant_task.apply(kwargs=task_kwargs, throw=False)
 
-        # Verify automatic lifecycle deletion of both user queues from Redis
-        self.assertFalse(self.conn.exists(q_a.key))
-        self.assertFalse(self.conn.exists(q_b.key))
-        self.assertNotIn(q_a.name, FairQueue.get_active_user_queues(self.conn))
-        self.assertNotIn(q_b.name, FairQueue.get_active_user_queues(self.conn))
-        self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, q_a.key))
-        self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, q_b.key))
-        self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, q_a.name))
-        self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, q_b.name))
+        self.assertTrue(res1.failed())
+        self.assertEqual(observed_countdowns, [1, 2, 4])
+        job.refresh_from_db()
+        batch.refresh_from_db()
+        self.assertEqual(job.retries_count, 3)
+        self.assertEqual(job.stage, "details_failed")
+        self.assertFalse(job.secondary_attempt_done)
+        self.assertEqual(int(self.broker_conn.llen("zomato_failed")), 1)
+        self.assertEqual(batch.failed_jobs, 0)
+        self.assertNotEqual(batch.status, "completed")
 
-    def test_06_rq_dashboard_keys_live_worker_survival_and_no_double_enqueue(self):
-        """
-        Verifies:
-        1. rq:queues stores valid 'rq:queue:<name>' keys so rq.Queue.all() / rq-dashboard never crash with 500.
-        2. FairQueue.dequeue_any(..., timeout=5) raises DequeueTimeout so burst=False live workers stay alive >2s.
-        3. start_queued_batch does not double-enqueue extract_urls_from_latlongs after dispatch_scrape_request.
-        """
-        from rq import Queue
-        from rq.exceptions import DequeueTimeout
-        from scraper_app.producers.producer import dispatch_scrape_request, start_queued_batch
-        from scraper_app.workers.worker import UserWorkerPool
+        # Beat recovery pops zomato_failed -> sets secondary_attempt_done=True, retries_count=0, stage='pending'
+        rec_res = recover_failed_restaurant_jobs.apply().get()
+        self.assertEqual(rec_res["requeued_count"], 1)
+        self.assertEqual(int(self.broker_conn.llen("zomato_failed")), 0)
+        job.refresh_from_db()
+        self.assertTrue(job.secondary_attempt_done)
+        self.assertEqual(job.retries_count, 0)
+        self.assertEqual(job.stage, "pending")
 
-        # 1. Dispatch request and verify start_queued_batch does not double-enqueue
+        # Phase 2: resumes by status ('details_failed'), fails 3 retries -> permanent failed_all_retries + fallback
+        observed_countdowns.clear()
+        with patch("scraper_app.tasks.get_active_scraper", return_value=MagicMock()), \
+             patch("scraper_app.views.restaurant_views.extract_restaurant_details", return_value=(None, None, "")), \
+             patch("scraper_app.alerts.send_slack_message", return_value=(True, "ok")), \
+             patch.object(process_restaurant_task, "retry", side_effect=capture_retry):
+            res2 = process_restaurant_task.apply(
+                kwargs={**task_kwargs, "resume_stage": "details_failed"},
+                throw=False,
+            )
+
+        self.assertTrue(res2.failed())
+        self.assertEqual(observed_countdowns, [1, 2, 4])
+        job.refresh_from_db()
+        batch.refresh_from_db()
+        self.assertEqual(job.retries_count, 3)
+        self.assertEqual(job.stage, "failed_all_retries")
+        self.assertTrue(job.secondary_attempt_done)
+        self.assertEqual(batch.failed_jobs, 1)
+        self.assertEqual(batch.status, "completed")
+        self.assertEqual(batch.progress, 100)
+
+        fallback_rec = RestaurantRecord.objects.filter(requestid=batch, pageurl=job.page_url).first()
+        self.assertIsNotNone(fallback_rec)
+        self.assertEqual(fallback_rec.status, "failed_all_retries")
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch.requestid)
+
+    def test_06_celery_beat_triggers_fair_feeder_and_failed_recovery(self):
+        """Verifies Celery Beat schedule routes (1m feeder / 5m failed recovery) and executes both tasks."""
+        beat_sched = getattr(settings, "CELERY_BEAT_SCHEDULE", {})
+        self.assertIn("fair-feeder-every-1-minute", beat_sched)
+        self.assertIn("recover-failed-jobs-every-5-minutes", beat_sched)
+        self.assertEqual(beat_sched["fair-feeder-every-1-minute"]["task"], "scraper_app.tasks.run_fair_feeder")
+        self.assertEqual(float(beat_sched["fair-feeder-every-1-minute"]["schedule"]), 60.0)
+        self.assertEqual(
+            beat_sched["recover-failed-jobs-every-5-minutes"]["task"],
+            "scraper_app.tasks.recover_failed_restaurant_jobs",
+        )
+        self.assertEqual(float(beat_sched["recover-failed-jobs-every-5-minutes"]["schedule"]), 300.0)
+
+        batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Madhapur",
+            status="processing_restaurants",
+            total_restaurants=2,
+        )
+        RestaurantJob.objects.create(
+            batch=batch,
+            name="Beat Pending",
+            page_url="/hyderabad/beat-pending/info",
+            stage="pending",
+        )
+        failed_job = RestaurantJob.objects.create(
+            batch=batch,
+            name="Beat Failed",
+            page_url="/hyderabad/beat-failed/info",
+            stage="details_failed",
+        )
+
+        feeder_res = run_fair_feeder.apply().get()
+        self.assertEqual(feeder_res["status"], "ok")
+        self.assertEqual(feeder_res["feeder"]["fed_jobs"], 1)
+
+        recovery_res = recover_failed_restaurant_jobs.apply().get()
+        self.assertEqual(recovery_res["requeued_count"], 1)
+        failed_job.refresh_from_db()
+        self.assertEqual(failed_job.stage, "pending")
+        self.assertEqual(failed_job.retries_count, 0)
+        self.assertTrue(failed_job.secondary_attempt_done)
+
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch.requestid)
+
+    def test_07_no_double_enqueue_and_batch_scoped_clear(self):
+        """start_queued_batch does not double-enqueue extract_urls_task; clear removes only matching batch."""
         res = dispatch_scrape_request(
             city="Hyderabad",
             location_raw="Banjara Hills",
             user=self.user_a,
         )
         batch = ScrapeBatch.objects.get(batch_id=res["batch_id"])
-        q_a = FairQueue.for_user(self.user_a, connection=self.conn, isolated=True)
-        self.assertEqual(q_a.count, 1)
+        q_ext = FairQueue.resolve_queue("zomato_extraction", broker_connection=self.broker_conn)
+        self.assertEqual(q_ext.count, 1)
 
         dup_res = start_queued_batch(batch)
         self.assertEqual(dup_res["status"], "success")
-        self.assertEqual(q_a.count, 1)  # Must still be 1 job, NOT 2!
+        self.assertEqual(q_ext.count, 1)
 
-        # 2. Verify rq:queues has valid 'rq:queue:...' key so rq.Queue.all() succeeds (no ValueError/500)
-        self.assertTrue(self.conn.sismember(GLOBAL_QUEUES_KEY, q_a.key))
-        self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, q_a.name))
-        # Clean any stale non-prefixed keys and verify Queue.all()
-        for qb in self.conn.smembers(GLOBAL_QUEUES_KEY):
-            s = qb.decode("utf-8") if isinstance(qb, bytes) else str(qb)
-            if not s.startswith("rq:queue:"):
-                self.conn.srem(GLOBAL_QUEUES_KEY, qb)
-        all_queues = Queue.all(connection=self.conn)
-        self.assertTrue(any(q.name == q_a.name for q in all_queues))
-
-        # 2b. Verify supervisor reconcile_user_pools auto-cleans malformed unprefixed keys & empty user queues
-        FairQueue.delete_user_queue(self.conn, self.user_a.id)
-        self.conn.sadd(GLOBAL_QUEUES_KEY, "user_858", "rq:queue:user_99998")
-        sup_clean = MultiUserWorkerSupervisor(workers=2, fallback_workers=0, burst=True)
-        try:
-            sup_clean.reconcile_user_pools(check_db_active=False)
-            self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, "user_858"))
-            self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, "rq:queue:user_99998"))
-        finally:
-            sup_clean.shutdown()
-
-        # 3. Verify DequeueTimeout raised when isolated queue is empty with timeout > 0
-        q_b_empty = FairQueue.for_user(self.user_b, connection=self.conn, isolated=True)
-        with self.assertRaises(DequeueTimeout):
-            FairQueue.dequeue_any([q_b_empty], timeout=5, connection=self.conn)
-
-        # 4. Verify live burst=False worker stays alive for >2s when idle and executes jobs arriving later
-        pool_b = UserWorkerPool(queue_name=q_b_empty.name, num_workers=1, burst=False, isolated=True)
-        try:
-            pool_b.start()
-            time.sleep(2.2)
-            self.assertEqual(pool_b.active_worker_count(), 1, "Live burst=False worker exited prematurely!")
-
-            q_b_empty.enqueue(concurrent_worker_pid_task, "test:iso:results_b", "LIVE")
-            deadline = time.time() + 5.0
-            while time.time() < deadline and self.conn.llen("test:iso:results_b") == 0:
-                time.sleep(0.1)
-            self.assertEqual(self.conn.llen("test:iso:results_b"), 1)
-        finally:
-            pool_b.shutdown(cleanup_queue=True, connection=self.conn)
-
-    def test_07_rq_dashboard_shows_live_queued_jobs_and_priority_preemption(self):
-        """Verifies native standard RQ list exposes all queued batch jobs directly in Redis and RQ Dashboard."""
-        from rq_dashboard.cli import make_flask_app
-        from rq_dashboard.web import get_queue_registry_jobs_count
-        from scraper_app.producers.producer import push_urls_to_queue
-
-        batch = ScrapeBatch.objects.create(user=self.user_a, city="Hyderabad", location="Madhapur", location_key="hyd_mad")
         for i in range(4):
             RestaurantJob.objects.create(
                 batch=batch,
@@ -398,41 +424,472 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
                 stage="pending",
             )
 
-        push_res = push_urls_to_queue(str(batch.requestid), user_id=self.user_a.id)
+        push_res = push_urls_to_queue(str(batch.requestid), batch_id=str(batch.batch_id), user_id=self.user_a.id)
         self.assertEqual(push_res["enqueued_jobs"], 4)
+        self.assertEqual(push_res["queue"], "zomato")
 
-        q_a = FairQueue.for_user(self.user_a, connection=self.conn, isolated=True)
-        # Enqueue a priority task (no batch_id) via enqueue_many -> must preempt at head of rq:queue:user_<id>
-        prio_jobs = q_a.enqueue_many([q_a.prepare_data(concurrent_worker_pid_task, args=("test:iso:results_a", "PRIO"))])
-        self.assertEqual(len(prio_jobs), 1)
+        other_task = process_restaurant_task.apply_async(
+            kwargs={"batch_id": "other-batch-keep", "job_record_id": 999, "restaurant_url": "/other"},
+            queue="zomato",
+        )
+        q_root = FairQueue.resolve_queue("zomato", broker_connection=self.broker_conn)
+        self.assertEqual(q_root.count, 5)
 
-        # Native Redis LLEN must show all 5 jobs directly in rq:queue:user_<id>
-        self.assertEqual(self.conn.llen(q_a.key), 5)
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch.requestid)
+        self.assertEqual(q_root.count, 1)
+        self.assertEqual(q_root.get_queued_messages()[0][0], other_task.id)
+        q_root.empty()
 
-        # RQ Dashboard Flask app context & live JSON endpoint must show all 5 queued jobs!
-        app = make_flask_app(None, None, None, "")
-        app.config["RQ_DASHBOARD_REDIS_URL"] = [f"redis://127.0.0.1:6379/{self.conn.connection_pool.connection_kwargs.get('db', 1)}"]
-        app.config["TESTING"] = True
-        with app.app_context():
-            app.redis_conn = self.conn
-            total_queued, dashboard_jobs = get_queue_registry_jobs_count(q_a.name, "queued", 0, 10, "asc", self.conn)
-            self.assertEqual(total_queued, 5)
-            self.assertEqual(len(dashboard_jobs), 5)
-            self.assertEqual(dashboard_jobs[0]["id"], prio_jobs[0].id)
+    def test_08_admin_superuser_only_periodic_tasks_and_status_resume(self):
+        """Queue limit lives on PeriodicTask (superusers only), keeps all beat fields, and Beat preserves edits."""
+        import json
+        from django_celery_beat.models import IntervalSchedule, PeriodicTask
+        from scraper_app.beat_scheduler import ZomatoDatabaseScheduler
+        from scraper_app.tasks import recover_failed_restaurant_jobs
+        from scraper_app.views.fair_queue_views import get_configured_max_queue_jobs
 
-        # Priority job must dequeue first, followed by batch restaurant jobs
-        first_popped = FairQueue.dequeue_any([q_a], timeout=0, connection=self.conn)
-        self.assertEqual(first_popped[0].id, prio_jobs[0].id)
-        self.assertEqual(self.conn.llen(q_a.key), 4)
+        self.conn.delete("zomato:fair_feeder:max_jobs")
+        PeriodicTask.objects.all().delete()
+        every_1m, _ = IntervalSchedule.objects.get_or_create(every=60, period=IntervalSchedule.SECONDS)
+        every_5m, _ = IntervalSchedule.objects.get_or_create(every=300, period=IntervalSchedule.SECONDS)
+        feeder_pt = PeriodicTask.objects.create(
+            interval=every_1m,
+            name="fair-feeder-every-1-minute",
+            task="scraper_app.tasks.run_fair_feeder",
+            enabled=True,
+        )
+        recover_pt = PeriodicTask.objects.create(
+            interval=every_5m,
+            name="recover-failed-jobs-every-5-minutes",
+            task="scraper_app.tasks.recover_failed_restaurant_jobs",
+            enabled=True,
+        )
 
-        # Verify legacy :batch:* subqueue migration preserves jobs cleanly into rq:queue:<name>
-        legacy_subq = f"{q_a.key}:batch:legacy-batch-123"
-        self.conn.rpush(legacy_subq, "legacy-job-1", "legacy-job-2")
-        self.conn.rpush(f"{q_a.key}:batches", "legacy-batch-123")
-        migrated = FairQueue.migrate_legacy_subqueues(self.conn, queue_name=q_a.name)
-        self.assertGreaterEqual(migrated, 2)
-        self.assertFalse(self.conn.exists(legacy_subq))
-        self.assertFalse(self.conn.exists(f"{q_a.key}:batches"))
-        self.assertEqual(self.conn.llen(q_a.key), 6)
+        # Regular user & staff non-superuser must be blocked (403)
+        self.client.force_login(self.user_a)
+        self.assertEqual(self.client.get("/api/queues/config/").status_code, 403)
+        self.assertEqual(
+            self.client.post("/api/queues/config/", data='{"max_queue_jobs": 10}', content_type="application/json").status_code,
+            403,
+        )
+        staff_only = User.objects.create_user(username="staff_no_su", password="p", is_staff=True, is_superuser=False)
+        self.client.force_login(staff_only)
+        self.assertEqual(self.client.get("/api/queues/config/").status_code, 403)
+        self.assertEqual(self.client.get("/admin/django_celery_beat/periodictask/").status_code, 403)
 
+        # Superuser sees Periodic Tasks index & change form with ALL django_celery_beat fields + Jobs Limit
+        superuser = User.objects.create_superuser(username="root_su", email="su@test.com", password="p")
+        self.client.force_login(superuser)
+        admin_list_resp = self.client.get("/admin/django_celery_beat/periodictask/")
+        self.assertEqual(admin_list_resp.status_code, 200)
+        list_html = admin_list_resp.content.decode("utf-8")
+        self.assertIn("fair-feeder-every-1-minute", list_html)
+        self.assertIn("40 (default)", list_html)
 
+        change_url = f"/admin/django_celery_beat/periodictask/{feeder_pt.pk}/change/"
+        change_get = self.client.get(change_url)
+        self.assertEqual(change_get.status_code, 200)
+        change_html = change_get.content.decode("utf-8")
+        self.assertIn("Jobs Limit Per Run", change_html)
+        self.assertIn("Clocked", change_html)
+        self.assertIn("Solar", change_html)
+
+        # Superuser sets jobs_limit=12 on fair-feeder-every-1-minute right from PeriodicTask Admin
+        save_resp = self.client.post(
+            change_url,
+            data={
+                "name": feeder_pt.name,
+                "task": feeder_pt.task,
+                "jobs_limit": "12",
+                "enabled": "on",
+                "description": "",
+                "interval": str(every_1m.pk),
+                "crontab": "",
+                "solar": "",
+                "clocked": "",
+                "start_time": "",
+                "args": "[]",
+                "kwargs": "{}",
+                "headers": "{}",
+            },
+            follow=True,
+        )
+        self.assertEqual(save_resp.status_code, 200)
+        feeder_pt.refresh_from_db()
+        self.assertEqual(json.loads(feeder_pt.kwargs)["jobs_limit"], 12)
+        self.assertEqual(get_configured_max_queue_jobs(connection=self.conn), 12)
+
+        # Beat restart update_from_dict() must NOT overwrite existing Admin PeriodicTask edits
+        from zomato_scraper.celery import app as celery_app
+
+        sched = ZomatoDatabaseScheduler(app=celery_app)
+        sched.update_from_dict(
+            {
+                "fair-feeder-every-1-minute": {
+                    "task": "scraper_app.tasks.run_fair_feeder",
+                    "schedule": 60.0,
+                    "kwargs": {},
+                }
+            }
+        )
+        feeder_pt.refresh_from_db()
+        self.assertEqual(json.loads(feeder_pt.kwargs)["jobs_limit"], 12)
+
+        get_resp = self.client.get("/api/queues/config/")
+        self.assertEqual(get_resp.status_code, 200)
+        self.assertEqual(get_resp.json()["default_max_queue_jobs"], 40)
+        self.assertEqual(get_resp.json()["max_queue_jobs"], 12)
+
+        batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Gachibowli",
+            status="processing_restaurants",
+            total_restaurants=20,
+        )
+        for i in range(20):
+            RestaurantJob.objects.create(
+                batch=batch,
+                name=f"Manual Limit {i}",
+                page_url=f"/hyd/ml-{i}/info",
+                stage="pending",
+            )
+
+        # Reject invalid limit on API
+        bad_resp = self.client.post(
+            "/api/queues/config/",
+            data='{"max_queue_jobs": 0}',
+            content_type="application/json",
+        )
+        self.assertEqual(bad_resp.status_code, 400)
+
+        # Beat 1-minute feeder respects PeriodicTask jobs_limit=12 when triggered with its kwargs
+        feeder_res = run_fair_feeder.apply(kwargs=json.loads(feeder_pt.kwargs)).get()
+        self.assertEqual(feeder_res["max_queue_jobs"], 12)
+        self.assertEqual(feeder_res["feeder"]["fed_jobs"], 12)
+        self.assertEqual(feeder_res["feeder"]["queued_in_redis"], 12)
+
+        feeder_res_2 = run_fair_feeder.apply().get()
+        self.assertEqual(feeder_res_2["max_queue_jobs"], 12)
+        self.assertEqual(feeder_res_2["feeder"]["fed_jobs"], 0)
+
+        # Superuser sets jobs_limit=2 on recover-failed-jobs-every-5-minutes & recovers only 2 of 3 failed jobs
+        recover_change_url = f"/admin/django_celery_beat/periodictask/{recover_pt.pk}/change/"
+        rec_save = self.client.post(
+            recover_change_url,
+            data={
+                "name": recover_pt.name,
+                "task": recover_pt.task,
+                "jobs_limit": "2",
+                "enabled": "on",
+                "description": "",
+                "interval": str(every_5m.pk),
+                "crontab": "",
+                "solar": "",
+                "clocked": "",
+                "start_time": "",
+                "args": "[]",
+                "kwargs": "{}",
+                "headers": "{}",
+            },
+            follow=True,
+        )
+        self.assertEqual(rec_save.status_code, 200)
+        recover_pt.refresh_from_db()
+        self.assertEqual(json.loads(recover_pt.kwargs)["jobs_limit"], 2)
+
+        for idx in range(3):
+            RestaurantJob.objects.create(
+                batch=batch,
+                name=f"Failed Rec {idx}",
+                page_url=f"/hyd/fail-rec-{idx}/info",
+                stage="details_failed",
+                retries_count=3,
+            )
+        rec_res = recover_failed_restaurant_jobs.apply(kwargs=json.loads(recover_pt.kwargs)).get()
+        self.assertEqual(rec_res["requeued_count"], 2)
+        self.assertEqual(RestaurantJob.objects.filter(batch=batch, stage="details_failed").count(), 1)
+
+        # Worker handles 'details_done' job by status (skips extract_restaurant_details, runs reviews only)
+        resume_job = RestaurantJob.objects.create(
+            batch=batch,
+            restaurant_id=778899,
+            name="Already Details Done",
+            page_url="/hyd/ml-done/info",
+            stage="details_done",
+        )
+
+        with patch("scraper_app.tasks.get_active_scraper", return_value=MagicMock()), \
+             patch("scraper_app.views.restaurant_views.extract_restaurant_details") as mock_det, \
+             patch("scraper_app.views.review_views.extract_restaurant_reviews", return_value=[]) as mock_rev:
+            out = process_restaurant_task.apply(
+                kwargs={
+                    "batch_id": str(batch.requestid),
+                    "job_record_id": resume_job.id,
+                    "restaurant_url": resume_job.page_url,
+                    "name": resume_job.name,
+                    "city": batch.city,
+                    "location": batch.location,
+                }
+            ).get()
+
+        mock_det.assert_not_called()
+        mock_rev.assert_called_once()
+        self.assertEqual(out["status"], "success")
+        resume_job.refresh_from_db()
+        self.assertEqual(resume_job.stage, "completed")
+        self.conn.delete("zomato:fair_feeder:max_jobs")
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch.requestid)
+
+    def test_09_ist_timezone_across_settings_admin_alerts_and_apis(self):
+        """Django, Celery/Beat, Admin formatters, Slack alerts, and parser payloads all use IST (Asia/Kolkata)."""
+        from datetime import datetime, timezone as py_timezone
+        from django.conf import settings
+        from django.contrib import admin
+        from django.utils import timezone as dj_timezone
+        from scraper_app.admin import ScrapeBatchAdmin
+        from scraper_app.alerts import build_request_completed_payload
+        from scraper_app.views.parser_views import build_delivery_document
+
+        self.assertEqual(settings.TIME_ZONE, "Asia/Kolkata")
+        self.assertTrue(settings.USE_TZ)
+        self.assertEqual(settings.CELERY_TIMEZONE, "Asia/Kolkata")
+        self.assertFalse(settings.CELERY_ENABLE_UTC)
+        self.assertEqual(dj_timezone.get_current_timezone_name(), "Asia/Kolkata")
+
+        # 2026-12-02 00:30:00 UTC == 2026-12-02 06:00:00 IST (+05:30)
+        fixed_utc = datetime(2026, 12, 2, 0, 30, 0, tzinfo=py_timezone.utc)
+        running_batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Gachibowli",
+            status="processing_restaurants",
+        )
+        batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Madhapur",
+            status="queued",
+            completed_jobs=1,
+            total_restaurants=1,
+        )
+        ScrapeBatch.objects.filter(pk=batch.pk).update(created_at=fixed_utc, completed_at=fixed_utc)
+        batch.refresh_from_db()
+
+        batch_admin = ScrapeBatchAdmin(ScrapeBatch, admin.site)
+        self.assertEqual(batch_admin.created_at_text(batch), "Dec 02, 06:00")
+        self.assertEqual(batch_admin.completed_at_text(batch), "Dec 02, 06:00")
+
+        self.client.force_login(self.user_a)
+        status_resp = self.client.get(f"/api/scrape-status/{running_batch.requestid}/")
+        self.assertEqual(status_resp.status_code, 200)
+        data = status_resp.json()
+        self.assertEqual(data["queued_batches"][0]["time_str"], "06:00:00")
+        self.assertTrue(data["queued_batches"][0]["created_at"].endswith("+05:30"))
+
+        batch_resp = self.client.get(f"/api/scrape-status/{batch.requestid}/")
+        self.assertEqual(batch_resp.status_code, 200)
+        self.assertTrue(batch_resp.json()["created_at"].endswith("+05:30"))
+        self.assertTrue(batch_resp.json()["updated_at"].endswith("+05:30"))
+
+        _, blocks, _ = build_request_completed_payload(batch, 100.0)
+        completed_field = [f["text"] for f in blocks[1]["fields"] if "Completed At" in f["text"]][0]
+        self.assertIn("IST", completed_field)
+
+        doc = build_delivery_document(
+            restaurant_id=101,
+            detail_data={"name": "Test IST Place"},
+            reviews_data={"reviews": []},
+            city="Hyderabad",
+            location="Madhapur",
+        )
+        self.assertTrue(doc["parsed_at"].endswith("+05:30"))
+
+    def test_10_orphaned_pending_jobs_released_and_requeued_by_fair_feeder(self):
+        """Stale `pending` rows missing from Redis `'zomato'` are released and re-queued by run_fair_feeder."""
+        from datetime import timedelta
+        from django.utils import timezone as dj_timezone
+        from django_celery_beat.models import PeriodicTask
+
+        self.conn.delete("zomato:fair_feeder:max_jobs")
+        PeriodicTask.objects.all().delete()
+        batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Jubilee Hills",
+            status="processing_restaurants",
+            total_restaurants=40,
+        )
+        # Simulate 40 orphaned pending jobs stuck with dead celery_task_id (>3 min old, Redis empty)
+        stale_ts = dj_timezone.now() - timedelta(minutes=10)
+        for idx in range(40):
+            j = RestaurantJob.objects.create(
+                batch=batch,
+                name=f"Orphan {idx}",
+                page_url=f"/hyd/orphan-{idx}/info",
+                stage="pending",
+                celery_task_id=f"dead-celery-id-{idx}",
+            )
+            RestaurantJob.objects.filter(pk=j.pk).update(updated_at=stale_ts)
+
+        # Even though all 40 had non-empty celery_task_id, Redis 'zomato' is empty -> healed & fed!
+        res = run_fair_feeder.apply().get()
+        self.assertEqual(res["feeder"]["status"], "fed")
+        self.assertGreaterEqual(res["feeder"]["fed_jobs"], 20)
+        self.assertEqual(
+            RestaurantJob.objects.filter(batch=batch, stage="pending", celery_task_id__startswith="dead-").count(),
+            0,
+        )
+        self.assertGreaterEqual(
+            RestaurantJob.objects.filter(batch=batch, stage="pending").exclude(celery_task_id="").count(),
+            20,
+        )
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch.requestid)
+
+    def test_11_internal_worker_endpoints_auth_and_execution(self):
+        """
+        Internal worker endpoints reject missing/invalid X-Worker-Secret (403),
+        execute backend logic with valid secret (200), and return 503 when retry is requested.
+        """
+        from unittest.mock import patch
+        from django.conf import settings
+        from rest_framework.test import APIClient
+
+        api_client = APIClient()
+        secret = settings.WORKER_INTERNAL_SECRET
+        endpoints = [
+            "/api/internal/worker/extract-urls/",
+            "/api/internal/worker/process-restaurant/",
+            "/api/internal/worker/run-fair-feeder/",
+            "/api/internal/worker/recover-failed/",
+        ]
+        for ep in endpoints:
+            resp_no_hdr = api_client.post(ep, data={}, format="json")
+            self.assertEqual(resp_no_hdr.status_code, 403, f"{ep} should reject missing secret")
+            resp_bad_hdr = api_client.post(ep, data={}, format="json", HTTP_X_WORKER_SECRET="wrong-secret")
+            self.assertEqual(resp_bad_hdr.status_code, 403, f"{ep} should reject invalid secret")
+
+        with patch("scraper_app.views.internal_worker_views.run_extract_urls_logic", return_value={"status": "completed", "batch_id": "b1"}) as m_ext:
+            r = api_client.post(
+                "/api/internal/worker/extract-urls/",
+                data={"batch_id": "b1", "city": "Hyderabad", "task_id": "t1", "retries": 0, "max_retries": 3},
+                format="json",
+                HTTP_X_WORKER_SECRET=secret,
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["status"], "completed")
+            m_ext.assert_called_once()
+
+        with patch("scraper_app.views.internal_worker_views.run_process_restaurant_logic", return_value={"status": "retry", "countdown": 4, "error": "429"}):
+            r = api_client.post(
+                "/api/internal/worker/process-restaurant/",
+                data={"batch_id": "b1", "job_record_id": 10, "retries": 1, "max_retries": 3},
+                format="json",
+                HTTP_X_WORKER_SECRET=secret,
+            )
+            self.assertEqual(r.status_code, 503)
+            self.assertEqual(r.json()["countdown"], 4)
+
+        with patch("scraper_app.views.internal_worker_views.run_fair_feeder_logic", return_value={"feeder": {"status": "fed", "fed_jobs": 5}}) as m_feed:
+            r = api_client.post(
+                "/api/internal/worker/run-fair-feeder/",
+                data={"jobs_limit": 20},
+                format="json",
+                HTTP_X_WORKER_SECRET=secret,
+            )
+            self.assertEqual(r.status_code, 200)
+            m_feed.assert_called_once_with(jobs_limit=20)
+
+        with patch("scraper_app.views.internal_worker_views.run_recover_failed_logic", return_value={"recovered": 2}) as m_rec:
+            r = api_client.post(
+                "/api/internal/worker/recover-failed/",
+                data={"jobs_limit": 10},
+                format="json",
+                HTTP_X_WORKER_SECRET=secret,
+            )
+            self.assertEqual(r.status_code, 200)
+            m_rec.assert_called_once_with(jobs_limit=10)
+
+    def test_12_parallel_url_extraction_uses_processing_restaurants_and_feeds_via_beat(self):
+        """
+        While URL extraction is running across pages, batch.status immediately uses
+        'processing_restaurants' (never 'extracting_urls'), Celery Beat run_fair_feeder
+        pushes newly inserted DB jobs into 'zomato' in parallel, and extraction_task_id
+        prevents premature batch completion until extraction finishes.
+        """
+        from unittest.mock import MagicMock, patch
+        from scraper_app.tasks import run_extract_urls_logic, run_fair_feeder_logic
+        from scraper_app.views.url_extraction_views import _scrape_location_coordinates
+
+        batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Madhapur",
+            status="queued",
+        )
+
+        mid_extraction_statuses = []
+        feeder_runs_during_extract = []
+
+        def _fake_scrape_coords(**kwargs):
+            # Batch must already be in 'processing_restaurants' (not 'extracting_urls')
+            batch.refresh_from_db()
+            mid_extraction_statuses.append(batch.status)
+
+            # Simulate Page 1 discovering 2 restaurants into DB while Page 2 is still pending
+            for i in range(1, 3):
+                RestaurantJob.objects.create(
+                    batch=batch,
+                    restaurant_id=9100 + i,
+                    name=f"Parallel Rest {i}",
+                    page_url=f"/hyd/parallel-{i}/info",
+                    stage="pending",
+                )
+            batch.total_restaurants = 2
+            batch.save(update_fields=["total_restaurants", "updated_at"])
+
+            # Celery Beat ticks mid-extraction: MUST feed these 2 jobs into 'zomato'
+            feed_mid = run_fair_feeder_logic(jobs_limit=40)
+            feeder_runs_during_extract.append(feed_mid)
+
+            # Even if Page 1 jobs complete before extraction finishes, batch MUST remain 'processing_restaurants'
+            RestaurantJob.objects.filter(batch=batch).update(stage="completed")
+            feed_mid_done = run_fair_feeder_logic(jobs_limit=40)
+            feeder_runs_during_extract.append(feed_mid_done)
+            batch.refresh_from_db()
+            self.assertEqual(batch.status, "processing_restaurants")
+            self.assertEqual(feed_mid_done["finalized_batches"], [])
+
+            return 2
+
+        fake_scraper = MagicMock()
+        fake_scraper.resolve_location.return_value = {
+            "city_id": "6",
+            "entity_id": "6",
+            "latitude": 17.448,
+            "longitude": 78.391,
+        }
+
+        with patch("scraper_app.views.url_extraction_views.get_active_scraper", return_value=fake_scraper), patch(
+            "scraper_app.views.url_extraction_views.fetch_city_html_fallback", return_value=[]
+        ), patch("scraper_app.views.url_extraction_views._scrape_location_coordinates", side_effect=_fake_scrape_coords):
+            res = run_extract_urls_logic(
+                batch_id=str(batch.requestid),
+                city="Hyderabad",
+                locations_list=[{"entity_title": "Madhapur", "latitude": 17.448, "longitude": 78.391}],
+                task_id="ext-parallel-1",
+            )
+
+        self.assertEqual(mid_extraction_statuses, ["processing_restaurants"])
+        self.assertEqual(feeder_runs_during_extract[0]["feeder"]["fed_jobs"], 2)
+        self.assertEqual(res["total_urls"], 2)
+        self.assertIsNone(res["dispatch"])
+
+        # Now extraction has finished (extraction_task_id cleared) and all jobs are completed -> Beat finalizes batch
+        batch.refresh_from_db()
+        self.assertEqual(batch.extraction_task_id, "")
+        final_feed = run_fair_feeder_logic(jobs_limit=40)
+        self.assertIn(str(batch.requestid), final_feed["finalized_batches"])
+        batch.refresh_from_db()
+        self.assertEqual(batch.status, "completed")
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch.requestid)
