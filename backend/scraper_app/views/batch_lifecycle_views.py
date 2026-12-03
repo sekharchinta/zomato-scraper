@@ -93,6 +93,21 @@ class TerminateBatchAPIView(BatchLookupMixin, APIView):
                     },
                     status=status.HTTP_409_CONFLICT,
                 )
+            # Idempotent retry recovery if an earlier termination crashed before marking jobs
+            if RestaurantJob.objects.filter(batch=req).exclude(stage__in=["completed", "terminated"]).exists():
+                RestaurantJob.objects.filter(batch=req).exclude(stage="completed").update(stage="terminated")
+                try:
+                    from scraper_app.views.fair_queue_views import clear_batch_from_zomato_queue, feed_zomato_queue
+
+                    clear_batch_from_zomato_queue(
+                        batch_id=batch_id_str,
+                        clear_finished=True,
+                        clear_failed=True,
+                        clear_started=True,
+                    )
+                    feed_zomato_queue()
+                except Exception as q_err:
+                    logger.warning("Error cancelling queue jobs on terminate retry for batch %s: %s", batch_id_str, q_err)
             return Response(
                 {
                     "status": "success",
@@ -120,7 +135,11 @@ class TerminateBatchAPIView(BatchLookupMixin, APIView):
         except Exception as q_err:
             logger.warning("Error cancelling queue jobs on terminate for batch %s: %s", batch_id_str, q_err)
 
-        next_batch = advance_next_queued_batch(req)
+        try:
+            next_batch = advance_next_queued_batch(req)
+        except Exception as adv_err:
+            logger.warning("Error advancing next queued batch after terminate for %s: %s", batch_id_str, adv_err)
+            next_batch = None
 
         next_batch_info = None
         if next_batch and next_batch.requestid != req.requestid:

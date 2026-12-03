@@ -1160,7 +1160,7 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
         from scraper_app.tasks import run_process_restaurant_logic
         from zomato_scraper.test_runner import _parse_redis_url_target
 
-        # 1. Superseded Celery retry skips calling retry_callback
+        # 1a. Mid-execution ownership loss skips calling retry_callback
         batch = ScrapeBatch.objects.create(
             user=self.user_a,
             city="Hyderabad",
@@ -1173,7 +1173,7 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
             name="Superseded Bistro",
             page_url="/hyd/superseded-bistro/info",
             stage="processing_details",
-            celery_task_id="newer-task-id",
+            celery_task_id="stale-task-id",
         )
         mock_retry_cb = MagicMock()
         with patch("scraper_app.tasks.get_active_scraper", return_value=MagicMock()), \
@@ -1195,6 +1195,28 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
             )
         self.assertEqual(sup_res["status"], "superseded")
         mock_retry_cb.assert_not_called()
+
+        # 1b. Stale-at-entry delivery cannot take ownership from newer-task-id
+        stale_entry_job = RestaurantJob.objects.create(
+            batch=batch,
+            name="Stale Entry Cafe",
+            page_url="/hyd/stale-entry-cafe/info",
+            stage="processing_details",
+            celery_task_id="newer-task-id",
+        )
+        with patch("scraper_app.views.base_task_views.RestaurantPipelineOrchestrator.execute") as mock_exec:
+            stale_entry_res = run_process_restaurant_logic(
+                batch_id=str(batch.requestid),
+                job_record_id=stale_entry_job.id,
+                restaurant_url=stale_entry_job.page_url,
+                task_id="stale-task-id",
+                current_retry=0,
+                max_retries=3,
+            )
+        self.assertEqual(stale_entry_res["status"], "superseded")
+        mock_exec.assert_not_called()
+        stale_entry_job.refresh_from_db()
+        self.assertEqual(stale_entry_job.celery_task_id, "newer-task-id")
 
         # 2. processing_reviews stage resumes reviews without refetching details when cached
         rev_job = RestaurantJob.objects.create(
@@ -1258,3 +1280,127 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
 
         # 6. test_runner parses Redis ?db= query parameter precedence over path
         self.assertEqual(_parse_redis_url_target("redis://127.0.0.1:6379/2?db=3")[:3], ("127.0.0.1", 6379, 3))
+
+    def test_16_coderabbit_round4_hardening(self):
+        """Verifies Round 4 fixes: secondary processing_reviews resume, terminated startup guard, city fallback scope, terminate advance isolation, stale reservation recovery."""
+        from django.utils import timezone as dj_tz
+        from rest_framework.test import APIClient
+        from scraper_app.tasks import run_process_restaurant_logic
+        from scraper_app.views.producer_views import reconcile_stale_extraction_reservations
+        from scraper_app.views.url_extraction_views import _execute_user_url_extraction
+
+        batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Madhapur",
+            status="processing_restaurants",
+            total_restaurants=2,
+        )
+
+        # 1. processing_reviews overrides stale resume_stage='details_failed' when cached payload exists
+        rev_job = RestaurantJob.objects.create(
+            batch=batch,
+            restaurant_id=889900,
+            name="Retry Checkpoint Place",
+            page_url="/hyd/retry-checkpoint-place/info",
+            stage="processing_reviews",
+            secondary_attempt_done=True,
+            celery_task_id="task-rev-1",
+        )
+        RestaurantRecord.objects.create(
+            requestid=batch,
+            restaurant_id=889900,
+            name="Retry Checkpoint Place",
+            pageurl=rev_job.page_url,
+            status="details_done",
+            raw_data={"restaurant_details": {"name": "Retry Checkpoint Place", "res_id": 889900}},
+        )
+        with patch("scraper_app.tasks.get_active_scraper", return_value=MagicMock()), \
+             patch("scraper_app.views.restaurant_views.extract_restaurant_details") as mock_det, \
+             patch("scraper_app.views.review_views.extract_restaurant_reviews", return_value=[]):
+            res = run_process_restaurant_logic(
+                batch_id=str(batch.requestid),
+                job_record_id=rev_job.id,
+                restaurant_url=rev_job.page_url,
+                name=rev_job.name,
+                city=batch.city,
+                location=batch.location,
+                resume_stage="details_failed",
+                task_id="task-rev-1",
+            )
+        self.assertEqual(res["status"], "success")
+        mock_det.assert_not_called()
+
+        # 2. TerminateBatchAPIView commits termination cleanly even if advance_next_queued_batch raises
+        api_client = APIClient()
+        api_client.force_authenticate(user=self.user_a)
+        term_batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Kondapur",
+            status="processing_restaurants",
+        )
+        with patch("scraper_app.views.batch_lifecycle_views.advance_next_queued_batch", side_effect=RuntimeError("adv fail")):
+            t_resp = api_client.post(f"/api/terminate-batch/{term_batch.batch_id}/")
+        self.assertEqual(t_resp.status_code, 200)
+        term_batch.refresh_from_db()
+        self.assertEqual(term_batch.status, "terminated")
+
+        # 3. _execute_user_url_extraction never reopens an already-terminated batch
+        ext_res = _execute_user_url_extraction(
+            batch_id=str(term_batch.requestid),
+            city=term_batch.city,
+            locations_list=[],
+            location_raw="Kondapur",
+            location_title="Kondapur",
+        )
+        self.assertEqual(ext_res["status"], "terminated")
+        term_batch.refresh_from_db()
+        self.assertEqual(term_batch.status, "terminated")
+        self.assertEqual(term_batch.extraction_task_id, "")
+
+        # 4. City HTML empty fallback does NOT suppress a failed locality upstream error
+        loc_fail_batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Gachibowli",
+            status="processing_restaurants",
+        )
+        mock_scraper = MagicMock()
+        mock_scraper.resolve_location.return_value = {"latitude": 17.44, "longitude": 78.34}
+        api_503 = MagicMock(status_code=503)
+        api_empty_html = MagicMock(
+            status_code=200,
+            text='<script>window.__PRELOADED_STATE__ = {"pages": {"current": {"sections": {"SECTION_SEARCH_RESULT": []}}}};</script>',
+        )
+        mock_scraper.session.post.return_value = api_503
+        mock_scraper.session.get.return_value = api_empty_html
+        with patch("scraper_app.views.url_extraction_views.get_active_scraper", return_value=mock_scraper), \
+             patch("scraper_app.views.url_extraction_views.fetch_city_html_fallback", return_value=[]):
+            with self.assertRaises(RuntimeError):
+                _execute_user_url_extraction(
+                    batch_id=str(loc_fail_batch.requestid),
+                    city="Hyderabad",
+                    locations_list=[{"entity_title": "Gachibowli", "entity_type": "subzone", "latitude": 17.44, "longitude": 78.34}],
+                    location_raw="Gachibowli",
+                    location_title="Gachibowli",
+                    mark_failed_on_error=False,
+                )
+
+        # 5. Stale extraction reservation without queued/active task is released back to 'queued'
+        stuck_batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Banjara Hills",
+            status="processing_restaurants",
+            extraction_task_id="missing-ext-task-uuid",
+            total_restaurants=0,
+        )
+        ScrapeBatch.objects.filter(pk=stuck_batch.pk).update(
+            updated_at=dj_tz.now() - dj_tz.timedelta(seconds=300)
+        )
+        released = reconcile_stale_extraction_reservations(grace_seconds=60)
+        self.assertGreaterEqual(released, 1)
+        stuck_batch.refresh_from_db()
+        self.assertEqual(stuck_batch.status, "queued")
+        self.assertEqual(stuck_batch.extraction_task_id, "")

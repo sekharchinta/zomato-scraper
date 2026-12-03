@@ -254,10 +254,24 @@ class RestaurantDetailsTask(BaseTask):
         scraper: Any,
         fallback_name: str = "",
         max_retries: int = 3,
+        celery_task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         from scraper_app.views import restaurant_views
 
-        self.update_job_stage(job_record, "processing_details")
+        current_tid = celery_task_id or self.get_current_celery_task_id()
+        if not self.update_job_stage(
+            job_record,
+            "processing_details",
+            exclude_stages=("completed", "failed_all_retries", "terminated"),
+            expected_celery_task_id=current_tid or None,
+        ):
+            return {
+                "status": job_record.stage,
+                "stage": job_record.stage,
+                "details": None,
+                "restaurant_id": job_record.restaurant_id,
+                "skipped": True,
+            }
         restaurant_details_raw, fetched_id, res_name = restaurant_views.extract_restaurant_details(
             restaurant_url=clean_path,
             scraper=scraper,
@@ -269,6 +283,8 @@ class RestaurantDetailsTask(BaseTask):
                 job_record,
                 "details_failed",
                 error_message="Failed to fetch restaurant details from API and HTML fallback.",
+                exclude_stages=("completed", "failed_all_retries", "terminated"),
+                expected_celery_task_id=current_tid or None,
             )
             return {
                 "status": "failed",
@@ -286,7 +302,20 @@ class RestaurantDetailsTask(BaseTask):
         if fetched_id:
             extra["restaurant_id"] = fetched_id
 
-        self.update_job_stage(job_record, "details_done", **extra)
+        if not self.update_job_stage(
+            job_record,
+            "details_done",
+            exclude_stages=("completed", "failed_all_retries", "terminated"),
+            expected_celery_task_id=current_tid or None,
+            **extra,
+        ):
+            return {
+                "status": job_record.stage,
+                "stage": job_record.stage,
+                "details": None,
+                "restaurant_id": restaurant_id,
+                "skipped": True,
+            }
         return {
             "status": "success",
             "stage": "details_done",
@@ -308,10 +337,11 @@ class RestaurantReviewsTask(BaseTask):
         restaurant_id: Optional[int],
         scraper: Any,
         max_review_pages: Optional[int] = 10,
+        celery_task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         from scraper_app.views import review_views
 
-        current_tid = self.get_current_celery_task_id()
+        current_tid = celery_task_id or self.get_current_celery_task_id()
         if not self.update_job_stage(
             job_record,
             "processing_reviews",
@@ -373,8 +403,9 @@ class RestaurantPipelineOrchestrator(BaseTask):
         location: str = "",
         max_review_pages: Optional[int] = 10,
         resume_stage: Optional[str] = None,
+        celery_task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        celery_task_id = self.get_current_celery_task_id()
+        celery_task_id = celery_task_id or self.get_current_celery_task_id()
         scraper = self.acquire_scraper()
 
         batch, job_record = self.load_batch_and_job(
@@ -391,13 +422,53 @@ class RestaurantPipelineOrchestrator(BaseTask):
             self.update_job_stage(job_record, "terminated", exclude_stages=("completed",))
             return {"status": "terminated", "job_id": job_record.id}
 
-        update_cols = ["started_at", "updated_at"]
+        now_ts = timezone.now()
+        if (
+            celery_task_id
+            and job_record.celery_task_id
+            and job_record.celery_task_id not in (celery_task_id, f"claiming:{celery_task_id}")
+            and job_record.stage != "pending"
+        ):
+            return {
+                "status": (
+                    job_record.stage
+                    if job_record.stage in ("completed", "failed_all_retries", "terminated")
+                    else "superseded"
+                ),
+                "job_id": job_record.id,
+                "skipped": True,
+            }
+        entry_updates: Dict[str, Any] = {"updated_at": now_ts}
         if celery_task_id:
-            job_record.celery_task_id = celery_task_id
-            update_cols.append("celery_task_id")
+            entry_updates["celery_task_id"] = celery_task_id
         if not job_record.started_at:
-            job_record.started_at = timezone.now()
-        job_record.save(update_fields=update_cols)
+            entry_updates["started_at"] = now_ts
+        if len(entry_updates) > 1:
+            entry_qs = RestaurantJob.objects.filter(pk=job_record.pk, batch=batch).exclude(
+                stage__in=("completed", "failed_all_retries", "terminated")
+            )
+            if celery_task_id:
+                entry_qs = entry_qs.filter(
+                    models.Q(celery_task_id=celery_task_id)
+                    | models.Q(celery_task_id=f"claiming:{celery_task_id}")
+                    | models.Q(celery_task_id="")
+                    | models.Q(stage="pending")
+                )
+            if entry_qs.update(**entry_updates) == 0:
+                job_record.refresh_from_db()
+                return {
+                    "status": (
+                        job_record.stage
+                        if job_record.stage in ("completed", "failed_all_retries", "terminated")
+                        else "superseded"
+                    ),
+                    "job_id": job_record.id,
+                    "skipped": True,
+                }
+            if celery_task_id:
+                job_record.celery_task_id = celery_task_id
+            if not job_record.started_at:
+                job_record.started_at = now_ts
 
         clean_path = self.normalize_url_path(restaurant_url)
         restaurant_details_raw: Optional[Dict[str, Any]] = None
@@ -421,27 +492,69 @@ class RestaurantPipelineOrchestrator(BaseTask):
                 scraper=scraper,
                 fallback_name=name,
                 max_retries=3,
+                celery_task_id=celery_task_id,
             )
+            if details_res.get("skipped"):
+                return {
+                    "status": details_res.get("status", job_record.stage),
+                    "job_id": job_record.id,
+                    "skipped": True,
+                }
             if details_res["status"] != "success":
                 return {"status": "failed", "stage": details_res["stage"], "job_id": job_record.id}
             restaurant_details_raw = details_res["details"]
             restaurant_id = details_res["restaurant_id"]
-            # Checkpoint details raw payload before reviews so reviews_failed retries keep full details
-            self.upsert_restaurant_record(
-                batch=batch,
-                clean_path=clean_path,
-                record_defaults={
-                    "restaurant_id": restaurant_id,
-                    "name": job_record.name or name or "Restaurant",
-                    "city": city,
-                    "location": location,
-                    "status": "details_done",
-                    "raw_data": {
-                        "restaurant_details": restaurant_details_raw or {},
-                        "page_url": clean_path,
+            # Fence details-done stage + raw checkpoint record together atomically before reviews
+            cp_name = job_record.name or name or "Restaurant"
+            with transaction.atomic():
+                cp_batch = ScrapeBatch.objects.select_for_update().filter(pk=batch.pk).first()
+                if not cp_batch or cp_batch.status == "terminated":
+                    self.update_job_stage(job_record, "terminated", exclude_stages=("completed",))
+                    return {"status": "terminated", "job_id": job_record.id}
+
+                locked_cp_job = (
+                    RestaurantJob.objects.select_for_update()
+                    .filter(pk=job_record.pk, batch=cp_batch)
+                    .first()
+                )
+                if (
+                    not locked_cp_job
+                    or locked_cp_job.stage in ("completed", "failed_all_retries", "terminated")
+                    or (
+                        celery_task_id
+                        and locked_cp_job.celery_task_id
+                        and locked_cp_job.celery_task_id != celery_task_id
+                    )
+                ):
+                    outcome_status = (
+                        locked_cp_job.stage
+                        if (locked_cp_job and locked_cp_job.stage in ("completed", "failed_all_retries", "terminated"))
+                        else "superseded"
+                    )
+                    return {"status": outcome_status, "job_id": job_record.id, "skipped": True}
+
+                locked_cp_job.stage = "details_done"
+                locked_cp_job.name = cp_name
+                if restaurant_id:
+                    locked_cp_job.restaurant_id = restaurant_id
+                locked_cp_job.save(update_fields=["stage", "name", "restaurant_id", "updated_at"])
+                job_record = locked_cp_job
+
+                self.upsert_restaurant_record(
+                    batch=cp_batch,
+                    clean_path=clean_path,
+                    record_defaults={
+                        "restaurant_id": restaurant_id,
+                        "name": cp_name,
+                        "city": city,
+                        "location": location,
+                        "status": "details_done",
+                        "raw_data": {
+                            "restaurant_details": restaurant_details_raw or {},
+                            "page_url": clean_path,
+                        },
                     },
-                },
-            )
+                )
 
         reviews_res = self.reviews_task.execute(
             batch=batch,
@@ -450,6 +563,7 @@ class RestaurantPipelineOrchestrator(BaseTask):
             restaurant_id=restaurant_id,
             scraper=scraper,
             max_review_pages=max_review_pages,
+            celery_task_id=celery_task_id,
         )
         if reviews_res.get("skipped"):
             return {"status": reviews_res.get("status", job_record.stage), "job_id": job_record.id, "skipped": True}

@@ -229,41 +229,49 @@ def set_configured_max_queue_jobs(max_jobs: Optional[int], connection: Optional[
         if not locked:
             raise RuntimeError("Concurrent queue limit update in progress; retry shortly.")
 
-        prev_redis_val = conn.get(FAIR_FEEDER_MAX_JOBS_KEY)
-        writer_token = str(uuid.uuid4())
-        pipe = conn.pipeline()
-        pipe.set(FAIR_FEEDER_MAX_JOBS_OWNER_KEY, writer_token)
-        if max_jobs is None:
-            pipe.delete(FAIR_FEEDER_MAX_JOBS_KEY)
-        else:
-            pipe.set(FAIR_FEEDER_MAX_JOBS_KEY, str(target))
-        pipe.execute()
-        try:
-            from django_celery_beat.models import PeriodicTask
+        from django_celery_beat.models import PeriodicTask
 
-            pt = PeriodicTask.objects.filter(name="fair-feeder-every-1-minute").first()
+        writer_token = str(uuid.uuid4())
+        with transaction.atomic():
+            pt = PeriodicTask.objects.select_for_update().filter(name="fair-feeder-every-1-minute").first()
             if pt:
                 kw = json.loads(pt.kwargs or "{}")
                 if not isinstance(kw, dict):
                     kw = {}
+                committed_prev = (
+                    str(kw["jobs_limit"])
+                    if kw.get("jobs_limit") is not None
+                    else None
+                )
                 if max_jobs is None:
                     kw.pop("jobs_limit", None)
                 else:
                     kw["jobs_limit"] = target
                 pt.kwargs = json.dumps(kw)
                 pt.save(update_fields=["kwargs", "date_changed"])
-        except Exception:
-            # Atomic token-verified rollback so concurrent writers setting the same value are never clobbered
-            restore_arg = b"__DELETE__" if prev_redis_val is None else prev_redis_val
-            conn.eval(
-                _ROLLBACK_MAX_JOBS_LUA,
-                2,
-                FAIR_FEEDER_MAX_JOBS_KEY,
-                FAIR_FEEDER_MAX_JOBS_OWNER_KEY,
-                writer_token,
-                restore_arg,
-            )
-            raise
+            else:
+                committed_prev = conn.get(FAIR_FEEDER_MAX_JOBS_KEY)
+
+            # Update Redis only after PostgreSQL save succeeds inside the lock & transaction
+            pipe = conn.pipeline()
+            pipe.set(FAIR_FEEDER_MAX_JOBS_OWNER_KEY, writer_token)
+            if max_jobs is None:
+                pipe.delete(FAIR_FEEDER_MAX_JOBS_KEY)
+            else:
+                pipe.set(FAIR_FEEDER_MAX_JOBS_KEY, str(target))
+            try:
+                pipe.execute()
+            except Exception:
+                restore_arg = b"__DELETE__" if committed_prev is None else committed_prev
+                conn.eval(
+                    _ROLLBACK_MAX_JOBS_LUA,
+                    2,
+                    FAIR_FEEDER_MAX_JOBS_KEY,
+                    FAIR_FEEDER_MAX_JOBS_OWNER_KEY,
+                    writer_token,
+                    restore_arg,
+                )
+                raise
     finally:
         if locked:
             try:
@@ -517,24 +525,14 @@ def feed_zomato_queue(
                         rejected_claims.append((unpub_job.id, unpub_claim))
                     raise
                 except Exception as pub_err:
-                    # Unknown outcome for current claim: clear only if broker confirms absent; clear subsequent unattempted claims
-                    try:
-                        broker_queued = {
-                            tid
-                            for tid, _ in FairQueue(root_name, broker_connection=broker_conn).get_queued_messages(
-                                raise_on_error=True
-                            )
-                            if tid
-                        }
-                        if task_uuid not in broker_queued:
-                            rejected_claims.append((job_record.id, claim_token))
-                    except Exception:
-                        logger.warning(
-                            "[FAIR_FEEDER] Uncertain publish outcome for job %d (claim=%s); retaining claim: %s",
-                            job_record.id,
-                            claim_token,
-                            pub_err,
-                        )
+                    # Unknown outcome for attempted publish: worker may already have reserved it off the ready list,
+                    # so retain this claim for stale-claim reconciliation while releasing unattempted subsequent claims.
+                    logger.warning(
+                        "[FAIR_FEEDER] Uncertain publish outcome for job %d (claim=%s); retaining claim: %s",
+                        job_record.id,
+                        claim_token,
+                        pub_err,
+                    )
                     for unpub_job, _, unpub_claim in claimed_jobs[idx + 1 :]:
                         rejected_claims.append((unpub_job.id, unpub_claim))
                     raise

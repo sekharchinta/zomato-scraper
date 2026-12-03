@@ -117,9 +117,37 @@ def run_process_restaurant_logic(
     effective_resume_stage = resume_stage
 
     if job_record:
+        if (
+            task_id
+            and job_record.celery_task_id
+            and job_record.celery_task_id not in (task_id, f"claiming:{task_id}")
+            and job_record.stage != "pending"
+        ):
+            return {"status": "superseded", "batch_id": batch_id, "job_id": job_record.id}
+
         if task_id and job_record.celery_task_id != task_id:
-            job_record.celery_task_id = task_id
-            job_record.save(update_fields=["celery_task_id", "updated_at"])
+            updated_owner = (
+                RestaurantJob.objects.filter(id=job_record.id, batch_id=batch_id)
+                .filter(
+                    models.Q(celery_task_id=task_id)
+                    | models.Q(celery_task_id=f"claiming:{task_id}")
+                    | models.Q(celery_task_id="")
+                    | models.Q(stage="pending")
+                )
+                .exclude(stage__in=("completed", "failed_all_retries", "terminated"))
+                .update(celery_task_id=task_id, updated_at=timezone.now())
+            )
+            job_record.refresh_from_db()
+            if updated_owner == 0 and job_record.celery_task_id != task_id:
+                if job_record.stage == "completed":
+                    return {"status": "success", "stage": "completed", "job_id": job_record.id, "deduplicated": True}
+                if job_record.stage == "failed_all_retries":
+                    return {"status": "failed", "stage": "failed_all_retries", "job_id": job_record.id}
+                return {
+                    "status": "terminated" if job_record.stage == "terminated" else "superseded",
+                    "batch_id": batch_id,
+                    "job_id": job_record.id,
+                }
 
         if job_record.stage == "completed":
             return {"status": "success", "stage": "completed", "job_id": job_record.id, "deduplicated": True}
@@ -127,7 +155,13 @@ def run_process_restaurant_logic(
         if job_record.stage == "failed_all_retries":
             return {"status": "failed", "stage": "failed_all_retries", "job_id": job_record.id}
 
-        if effective_resume_stage is None and job_record.stage in ("details_done", "processing_reviews", "reviews_failed", "details_failed"):
+        if job_record.stage in ("details_done", "processing_reviews", "reviews_failed") and effective_resume_stage in (
+            None,
+            "pending",
+            "details_failed",
+        ):
+            effective_resume_stage = job_record.stage
+        elif effective_resume_stage is None and job_record.stage == "details_failed":
             effective_resume_stage = job_record.stage
 
     orchestrator = RestaurantPipelineOrchestrator(scraper_factory=get_active_scraper)
@@ -142,6 +176,7 @@ def run_process_restaurant_logic(
             location=location,
             max_review_pages=max_review_pages,
             resume_stage=effective_resume_stage,
+            celery_task_id=task_id or None,
         )
         if result.get("status") == "failed":
             job_record = (
@@ -227,6 +262,7 @@ def run_fair_feeder_logic(jobs_limit: Optional[int] = None) -> Dict[str, Any]:
     from scraper_app.views.producer_views import (
         UserProducer,
         complete_or_terminate_batch_and_advance,
+        reconcile_stale_extraction_reservations,
         start_queued_batch,
     )
 
@@ -274,6 +310,8 @@ def run_fair_feeder_logic(jobs_limit: Optional[int] = None) -> Dict[str, Any]:
                 except Exception:
                     pass
                 finalized_batches.append(str(batch.requestid))
+
+    reconcile_stale_extraction_reservations()
 
     started_batches: List[str] = []
     for q_batch in ScrapeBatch.objects.filter(

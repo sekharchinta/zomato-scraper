@@ -130,13 +130,29 @@ def _execute_user_url_extraction(
         logger.error("[URL_EXTRACTOR] ScrapeBatch '%s' not found. Aborting.", batch_id)
         return {"status": "error", "message": f"Batch {batch_id} not found"}
 
-    batch.status = "processing_restaurants"
-    batch.progress = max(int(batch.progress or 0), 5)
-    if not batch.started_at:
-        batch.started_at = timezone.now()
+    now_ts = timezone.now()
+    startup_updates: Dict[str, Any] = {
+        "status": "processing_restaurants",
+        "progress": max(int(batch.progress or 0), 5),
+        "started_at": batch.started_at or now_ts,
+        "updated_at": now_ts,
+    }
     if not str(batch.extraction_task_id or "").strip():
-        batch.extraction_task_id = "extracting"
-    batch.save(update_fields=["status", "progress", "started_at", "extraction_task_id", "updated_at"])
+        startup_updates["extraction_task_id"] = "extracting"
+    started_ok = (
+        ScrapeBatch.objects.filter(pk=batch.pk)
+        .exclude(status__in=["terminated", "failed", "completed"])
+        .update(**startup_updates)
+    )
+    batch.refresh_from_db()
+    if started_ok == 0 or batch.status in ("terminated", "failed", "completed"):
+        logger.info("[URL_EXTRACTOR] Skipping startup for batch %s in terminal status '%s'.", batch_id, batch.status)
+        return {
+            "status": "terminated" if batch.status == "terminated" else batch.status,
+            "batch_id": batch_id,
+            "total_urls": RestaurantJob.objects.filter(batch=batch).count(),
+            "dispatch": None,
+        }
 
     if not locations_list:
         from scraper_app.views.producer_views import resolve_locations_list
@@ -272,8 +288,12 @@ def _execute_user_url_extraction(
                 "dispatch": None,
             }
 
+        city_fallback_covers_scope = (loc_count <= 1) and (
+            _is_all_locations_value(location_raw or location_title, city)
+            or (bool(locations_list) and str(locations_list[0].get("entity_type") or "").lower() == "city")
+        )
         html_fallback_ok = False
-        if total_discovered_urls == 0:
+        if total_discovered_urls == 0 and (not upstream_errors or city_fallback_covers_scope):
             logger.info("[URL_EXTRACTOR] 0 restaurants discovered via API for %s. Attempting public HTML preloaded fallback...", city)
             try:
                 html_resp = scraper.session.get(
@@ -320,7 +340,7 @@ def _execute_user_url_extraction(
                                 stage="pending",
                             )
                             total_discovered_urls += 1
-                        if isinstance(raw_res_list, list):
+                        if isinstance(raw_res_list, list) and (not upstream_errors or city_fallback_covers_scope):
                             html_fallback_ok = True
             except Exception as html_err:
                 logger.warning("[URL_EXTRACTOR] HTML preloaded fallback error: %s", html_err)

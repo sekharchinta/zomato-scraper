@@ -9,7 +9,7 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional
 from django.conf import settings
-from django.db import transaction
+from django.db import models, transaction
 from django.utils import timezone
 from rest_framework import permissions, status
 from rest_framework.response import Response
@@ -693,10 +693,15 @@ def start_queued_batch(queued_batch: Any) -> Dict[str, Any]:
             task_id=reserved_task_uuid,
             queue=extraction_queue,
         )
+    except (ValueError, TypeError, ConnectionRefusedError):
+        ScrapeBatch.objects.filter(
+            pk=queued_batch.pk,
+            status="processing_restaurants",
+            extraction_task_id=reserved_task_uuid,
+        ).update(status="queued", extraction_task_id="", updated_at=timezone.now())
+        raise
     except Exception:
-        # Leave ambiguous transport failures with extraction_task_id intact for Beat retry inspection;
-        # only revert guaranteed local setup errors? Here let Beat/next inspect check reserved_task_uuid cleanly,
-        # restoring status='queued' so the batch remains eligible for retry.
+        # Retain reserved_task_uuid for Beat inspection / stale-reservation recovery while returning batch to queued
         ScrapeBatch.objects.filter(
             pk=queued_batch.pk,
             status="processing_restaurants",
@@ -718,6 +723,76 @@ def start_queued_batch(queued_batch: Any) -> Dict[str, Any]:
         "batch_id": batch_id_str,
         "celery_task_id": queued_batch.extraction_task_id,
     }
+
+
+def reconcile_stale_extraction_reservations(grace_seconds: int = 180) -> int:
+    """
+    Releases batches left in `status='processing_restaurants'` with a reserved `extraction_task_id`,
+    zero discovered jobs, and no queued/active Celery extraction task after `grace_seconds`.
+    """
+    cutoff = timezone.now() - timezone.timedelta(seconds=max(1, int(grace_seconds)))
+    stale_batches = list(
+        ScrapeBatch.objects.filter(
+            status="processing_restaurants",
+            extraction_task_id__gt="",
+            total_restaurants=0,
+            updated_at__lt=cutoff,
+        )
+        .annotate(has_jobs=models.Exists(RestaurantJob.objects.filter(batch_id=models.OuterRef("pk"))))
+        .filter(has_jobs=False)
+    )
+    if not stale_batches:
+        return 0
+
+    extraction_queue = FairQueue.get_extraction_queue_name()
+    try:
+        broker_conn = get_celery_broker_connection()
+        queued_pairs = FairQueue.resolve_queue(extraction_queue, broker_connection=broker_conn).get_queued_messages(
+            raise_on_error=True
+        )
+    except Exception:
+        return 0
+
+    queued_task_ids = {tid for tid, _ in queued_pairs if tid}
+    queued_batch_ids = {str(kw.get("batch_id") or "") for _, kw in queued_pairs if kw.get("batch_id")}
+
+    try:
+        from celery.result import AsyncResult
+        from zomato_scraper.celery import app as celery_app
+    except Exception:
+        return 0
+
+    released = 0
+    now_ts = timezone.now()
+    for batch in stale_batches:
+        tid = str(batch.extraction_task_id or "").strip()
+        bid = str(batch.requestid)
+        if not tid or tid in queued_task_ids or bid in queued_batch_ids:
+            continue
+        try:
+            if AsyncResult(tid, app=celery_app).state in ("STARTED", "RETRY"):
+                continue
+        except Exception:
+            continue
+        updated = ScrapeBatch.objects.filter(
+            pk=batch.pk,
+            status="processing_restaurants",
+            extraction_task_id=tid,
+            total_restaurants=0,
+            updated_at__lt=cutoff,
+        ).update(
+            status="queued",
+            extraction_task_id="",
+            updated_at=now_ts,
+        )
+        if updated:
+            released += 1
+            logger.warning(
+                "[PRODUCER] Released stale extraction reservation for batch %s (missing task %s) back to 'queued'.",
+                bid,
+                tid,
+            )
+    return released
 
 
 def complete_or_terminate_batch_and_advance(

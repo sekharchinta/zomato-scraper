@@ -313,7 +313,8 @@ class FailedJobsHandler:
                 claimed = RestaurantJob.objects.filter(
                     retry_eligible_q,
                     id=job_record.id,
-                    stage__in=RECOVERABLE_FAILED_STAGES,
+                    stage=orig_stage,
+                    celery_task_id=job_record.celery_task_id,
                     secondary_attempt_done=False,
                 ).update(
                     secondary_attempt_done=True,
