@@ -36,7 +36,7 @@ class GoogleAuthTestCase(TestCase):
         data = response.json()
         self.assertEqual(data.get("status"), "error")
 
-    @patch("scraper_app.auth_views.id_token.verify_oauth2_token")
+    @patch("scraper_app.views.auth_views.id_token.verify_oauth2_token")
     def test_google_auth_callback_success(self, mock_verify):
         """Tests successful Google authentication, user creation, and session login."""
         mock_verify.return_value = {
@@ -86,7 +86,7 @@ class GoogleAuthTestCase(TestCase):
         me_after_logout = self.client.get("/api/auth/me/")
         self.assertFalse(me_after_logout.json().get("authenticated"))
 
-    @patch("scraper_app.tasks.location_extractor.ZomatoScraper")
+    @patch("scraper_app.views.search_locations_views.ZomatoScraper")
     def test_authenticated_search_locations_binds_user(self, mock_scraper_cls):
         """Tests that location searches performed by an authenticated user attach user to LatLongData."""
         mock_scraper = mock_scraper_cls.return_value
@@ -145,7 +145,7 @@ class GoogleAuthTestCase(TestCase):
             data = resp.json()
             self.assertEqual(data.get("status"), "success")
 
-    @patch("scraper_app.auth_views.id_token.verify_oauth2_token")
+    @patch("scraper_app.views.auth_views.id_token.verify_oauth2_token")
     def test_relogin_with_same_google_id_reuses_same_user_id(self, mock_verify):
         """Verifies that subsequent logins with the exact same google_id reuse the existing User record and user.id."""
         mock_verify.return_value = {

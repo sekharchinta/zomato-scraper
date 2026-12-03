@@ -48,9 +48,9 @@ def _is_alert_already_sent(batch_id: str, alert_type: str) -> bool:
     Returns True if an alert of this type was already dispatched for this batch.
     """
     try:
-        import django_rq
-        queue_name = getattr(settings, "SINGLE_QUEUE_NAME", "zomato")
-        redis_conn = django_rq.get_connection(queue_name)
+        from scraper_app.views.fair_queue_views import get_redis_connection
+
+        redis_conn = get_redis_connection()
         dedup_key = f"zomato:alert:sent:{batch_id}:{alert_type}"
         # Set if not exists, 24-hour expiration (86400 seconds)
         was_set = redis_conn.set(dedup_key, "1", nx=True, ex=86400)
@@ -151,7 +151,7 @@ def build_request_completed_payload(
     completed = getattr(batch, "completed_jobs", 0)
     failed = getattr(batch, "failed_jobs", 0)
     total = getattr(batch, "total_restaurants", 0) or (completed + failed)
-    now_str = timezone.now().strftime("%Y-%m-%d %H:%M:%S %Z")
+    now_str = timezone.localtime().strftime("%Y-%m-%d %H:%M:%S %Z")
 
     fallback_text = (
         f"✅ [Zomato Alert] Request Completed: Batch {batch_id} ({city}, {loc}) "
@@ -197,7 +197,7 @@ def build_low_success_rate_payload(
     completed = getattr(batch, "completed_jobs", 0)
     failed = getattr(batch, "failed_jobs", 0)
     total = getattr(batch, "total_restaurants", 0) or (completed + failed)
-    now_str = timezone.now().strftime("%Y-%m-%d %H:%M:%S %Z")
+    now_str = timezone.localtime().strftime("%Y-%m-%d %H:%M:%S %Z")
 
     fallback_text = (
         f"⚠️ [Zomato Alert] Low Success Rate: {success_rate:.1f}% (< {threshold:.1f}%) "

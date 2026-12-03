@@ -107,7 +107,11 @@ export function CompletedBatchesList({
             : 'bg-emerald-400';
 
           const dateStr = item.completed_at
-            ? new Date(item.completed_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            ? new Date(item.completed_at).toLocaleTimeString('en-IN', {
+                hour: '2-digit',
+                minute: '2-digit',
+                timeZone: 'Asia/Kolkata',
+              })
             : 'Done';
 
           return (

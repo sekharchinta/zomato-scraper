@@ -1,259 +1,294 @@
 """
 tests/test_dynamic_per_user_queues.py
 
-Comprehensive Test Suite for Dynamic Per-User Dedicated Redis Queues
-with Automatic Lifecycle Deletion.
+Comprehensive Test Suite for the Bounded Fair-Feeder Single-Queue Architecture ('zomato')
+backed by Celery + Redis Broker:
 
 Verifies:
-1. Dynamic Queue Creation: Dedicated queue 'rq:queue:user_<id>' created for each user.
-2. Multi-User Registration: Active users tracked in 'rq:active_user_queues' and 'rq:queues'.
-3. Fair Interleaved Worker Dispatch: Jobs strictly alternate round-robin across users (A1 -> B1 -> A2 -> B2).
-4. Automatic Lifecycle Deletion: User queue automatically deleted from Redis RAM and RQ Dashboard
-   immediately when all jobs are completed.
-5. Independent Processing: When one user completes, other users continue processing without interruption.
-6. Termination Cleanup: Terminating/deleting a batch immediately purges the user's queue.
+1. Single Queue Routing: FairQueue resolves all users/batches to the single 'zomato' Celery queue.
+2. Single-User Saturation: 1 active user fills up to the 10-job bounded window in 'zomato'.
+3. Fair Multi-User Interleaving: 2+ concurrent users are fed round-robin into 'zomato' (A, B, A, B...).
+4. Global Bounded Cap & Rotating Cursor: Large multi-user bursts respect the 30-job global ceiling
+   and rotate the Redis user cursor fairly across cycles.
+5. Selective Batch Cleanup: clear_batch_from_zomato_queue deletes ONLY the target batch_id tasks
+   while preserving all sibling batches and other users inside 'zomato'.
+6. Producer Flow: verify_batch_and_request_ids, dispatch_scrape_request, and push_urls_to_queue
+   all route into Celery Redis queues via Bounded Fair-Feeder.
 """
 
-import time
-import uuid
 from django.contrib.auth.models import User
 from django.test import TestCase
-import django_rq
 from redis import Redis
-from rq.job import Job, JobStatus
 
-from scraper_app.models import ScrapeBatch, RestaurantJob, UserProfile
-from scraper_app.workers.fair_queue import (
+from scraper_app.models import RestaurantJob, ScrapeBatch, UserProfile
+from scraper_app.tasks import process_restaurant_task
+from scraper_app.views.fair_queue_views import (
+    FAIR_CURSOR_KEY,
     FairQueue,
-    ACTIVE_USERS_KEY,
-    GLOBAL_QUEUES_KEY,
+    clear_batch_from_zomato_queue,
+    feed_zomato_queue,
+    get_celery_broker_connection,
+    get_redis_connection,
 )
-from scraper_app.producers.producer import push_urls_to_queue
+from scraper_app.views.producer_views import (
+    dispatch_scrape_request,
+    push_urls_to_queue,
+    verify_batch_and_request_ids,
+)
 
 
-def dummy_job_func(x):
-    return x * 2
-
-
-class DynamicPerUserQueueLifecycleTests(TestCase):
+class BoundedFairFeederQueueTests(TestCase):
     def setUp(self):
-        self.conn: Redis = django_rq.get_connection("zomato")
-        # Clear any queues left by earlier test classes on isolated test Redis DB (never touch live DB 1)
+        self.conn: Redis = get_redis_connection()
+        self.broker_conn: Redis = get_celery_broker_connection()
         if int(self.conn.connection_pool.connection_kwargs.get("db", 1)) != 1:
             self.conn.flushdb()
+        if int(self.broker_conn.connection_pool.connection_kwargs.get("db", 3)) not in (1, 3, 4):
+            self.broker_conn.flushdb()
 
-        # Create two distinct test users
+        self.root_queue = FairQueue.get_root_queue_name()
+        self.queue = FairQueue.resolve_queue(self.root_queue, connection=self.conn, broker_connection=self.broker_conn)
+        self.queue.empty()
+        self.conn.delete(FAIR_CURSOR_KEY)
+
         self.user_a = User.objects.create_user(username="alice", email="alice@example.com", password="password123")
-        self.profile_a = UserProfile.objects.create(user=self.user_a, google_id="google_alice_101")
+        UserProfile.objects.create(user=self.user_a, google_id="google_alice_101")
 
         self.user_b = User.objects.create_user(username="bob", email="bob@example.com", password="password123")
-        self.profile_b = UserProfile.objects.create(user=self.user_b, google_id="google_bob_202")
-
-        FairQueue.delete_user_queue(self.conn, self.user_a.id)
-        FairQueue.delete_user_queue(self.conn, self.user_b.id)
+        UserProfile.objects.create(user=self.user_b, google_id="google_bob_202")
 
         self.batch_a = ScrapeBatch.objects.create(
             user=self.user_a,
             city="Hyderabad",
             location="Banjara Hills",
             status="processing_restaurants",
-            location_key="banjara_hills_hyderabad",
         )
-
         self.batch_b = ScrapeBatch.objects.create(
             user=self.user_b,
             city="Bangalore",
             location="Indiranagar",
             status="processing_restaurants",
-            location_key="indiranagar_bangalore",
         )
 
     def tearDown(self):
-        FairQueue.delete_user_queue(self.conn, self.user_a.id)
-        FairQueue.delete_user_queue(self.conn, self.user_b.id)
+        self.queue.empty()
+        FairQueue.resolve_queue(FairQueue.get_extraction_queue_name(), broker_connection=self.broker_conn).empty()
+        self.conn.delete(FAIR_CURSOR_KEY)
+        self.conn.delete("zomato:fair_feeder:max_jobs")
 
-    def test_dynamic_per_user_queue_creation_and_registration(self):
-        """Phase 1 & 2: Creating and enqueuing jobs into dedicated user queues."""
-        queue_a = FairQueue.for_user(self.user_a, connection=self.conn)
-        self.assertEqual(queue_a.name, f"user_{self.user_a.id}")
-        self.assertEqual(queue_a.key, f"rq:queue:user_{self.user_a.id}")
+    def test_single_root_queue_resolution(self):
+        """All FairQueue helpers resolve cleanly to Celery queues."""
+        q_root = FairQueue.resolve_queue(connection=self.conn, broker_connection=self.broker_conn)
+        self.assertEqual(q_root.name, "zomato")
+        self.assertEqual(q_root.key, "zomato")
+        self.assertEqual(FairQueue.get_root_queue_name(), "zomato")
+        self.assertEqual(FairQueue.get_extraction_queue_name(), "zomato_extraction")
+        self.assertEqual(FairQueue.get_scheduler_queue_name(), "zomato_scheduler")
+        self.assertEqual(FairQueue.get_failed_queue_name(), "zomato_failed")
 
-        # Enqueue priority job for User A
-        job_a1 = queue_a.enqueue(dummy_job_func, 10)
-        self.assertIsNotNone(job_a1)
+    def test_single_user_bounded_window_and_refill(self):
+        """1 user with 45 pending DB jobs fills <= 40 slots in 'zomato' and refills incrementally."""
+        for idx in range(45):
+            RestaurantJob.objects.create(
+                batch=self.batch_a,
+                name=f"Alice Rest {idx}",
+                page_url=f"https://www.zomato.com/alice-{idx}",
+                stage="pending",
+            )
 
-        # Verify User A is registered in active user queues list and global queues set (with rq:queue: key prefix)
-        active_users = FairQueue.get_active_user_queues(self.conn)
-        self.assertIn(queue_a.name, active_users)
-        self.assertTrue(self.conn.sismember(GLOBAL_QUEUES_KEY, queue_a.key))
-        self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, queue_a.name))
-
-        # Enqueue priority job for User B
-        queue_b = FairQueue.for_user(self.user_b, connection=self.conn)
-        job_b1 = queue_b.enqueue(dummy_job_func, 20)
-        self.assertIsNotNone(job_b1)
-
-        # Verify both User A and User B are active
-        active_users = FairQueue.get_active_user_queues(self.conn)
-        self.assertIn(queue_a.name, active_users)
-        self.assertIn(queue_b.name, active_users)
-        self.assertEqual(len(active_users), 2)
-
-    def test_fair_interleaved_multi_user_round_robin_dispatch(self):
-        """Phase 3: Worker dispatch strictly alternates 1-by-1 between User A and User B."""
-        queue_a = FairQueue.for_user(self.user_a, connection=self.conn)
-        queue_b = FairQueue.for_user(self.user_b, connection=self.conn)
-
-        # Enqueue 3 batch jobs for User A
-        datas_a = [
-            queue_a.prepare_data(dummy_job_func, args=(i,), kwargs={"batch_id": str(self.batch_a.requestid)})
-            for i in range(3)
-        ]
-        queue_a.enqueue_many(datas_a)
-
-        # Enqueue 3 batch jobs for User B
-        datas_b = [
-            queue_b.prepare_data(dummy_job_func, args=(i + 10,), kwargs={"batch_id": str(self.batch_b.requestid)})
-            for i in range(3)
-        ]
-        queue_b.enqueue_many(datas_b)
-
-        # Dequeue 6 jobs and verify alternating pattern (A -> B -> A -> B -> A -> B)
-        dequeued_queues = []
-        for _ in range(6):
-            res = FairQueue.dequeue_any([queue_a], timeout=0, connection=self.conn)
-            self.assertIsNotNone(res)
-            job, popped_queue = res
-            dequeued_queues.append(popped_queue.name)
-
-        # Count 3 for each user and verify interleaving
-        self.assertEqual(dequeued_queues.count(queue_a.name), 3)
-        self.assertEqual(dequeued_queues.count(queue_b.name), 3)
-
-        # Verify no two consecutive jobs belong to the same user (unless other user is empty)
-        for i in range(len(dequeued_queues) - 1):
-            self.assertNotEqual(dequeued_queues[i], dequeued_queues[i + 1])
-
-    def test_automatic_lifecycle_queue_deletion_on_completion(self):
-        """Phase 4 & 5: When User A finishes, queue is deleted from Redis, while User B continues."""
-        queue_a = FairQueue.for_user(self.user_a, connection=self.conn)
-        queue_b = FairQueue.for_user(self.user_b, connection=self.conn)
-
-        # User A has 1 job; User B has 2 jobs
-        datas_a = [
-            queue_a.prepare_data(dummy_job_func, args=(1,), kwargs={"batch_id": str(self.batch_a.requestid)})
-        ]
-        queue_a.enqueue_many(datas_a)
-
-        datas_b = [
-            queue_b.prepare_data(dummy_job_func, args=(i,), kwargs={"batch_id": str(self.batch_b.requestid)})
-            for i in range(2)
-        ]
-        queue_b.enqueue_many(datas_b)
-
-        # Pop 1st job -> User A
-        res1 = FairQueue.dequeue_any([queue_a], timeout=0, connection=self.conn)
-        self.assertIsNotNone(res1)
-
-        # Pop 2nd job -> User B
-        res2 = FairQueue.dequeue_any([queue_a], timeout=0, connection=self.conn)
-        self.assertIsNotNone(res2)
-
-        # At this point, User A has 0 jobs remaining!
-        # The next dequeue cycle triggers the automatic cleanup in Lua
-        res3 = FairQueue.dequeue_any([queue_a], timeout=0, connection=self.conn)
-        self.assertIsNotNone(res3)
-        self.assertEqual(res3[1].name, queue_b.name)  # Must be User B's 2nd job
-
-        # Verify User A's queue key is completely deleted from Redis RAM
-        self.assertFalse(self.conn.exists(queue_a.key))
-        self.assertFalse(self.conn.exists(f"{queue_a.key}:batches"))
-
-        # Verify User A is removed from active user queues and RQ dashboard
-        active_users = FairQueue.get_active_user_queues(self.conn)
-        self.assertNotIn(queue_a.name, active_users)
-        self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, queue_a.name))
-
-        # But User B is still active or finishing cleanly
-        # Now dequeue when empty
-        res_empty = FairQueue.dequeue_any([queue_a], timeout=0, connection=self.conn)
-        self.assertIsNone(res_empty)
-
-        # After empty pop, User B is also automatically pruned!
-        self.assertFalse(self.conn.exists(queue_b.key))
-        self.assertFalse(self.conn.exists(f"{queue_b.key}:batches"))
-        self.assertNotIn(queue_b.name, FairQueue.get_active_user_queues(self.conn))
-        self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, queue_b.name))
-
-    def test_instant_queue_deletion_on_batch_removal(self):
-        """Phase 6: Removing/terminating a batch flushes and deletes the user queue."""
-        queue_a = FairQueue.for_user(self.user_a, connection=self.conn)
-        datas_a = [
-            queue_a.prepare_data(dummy_job_func, args=(i,), kwargs={"batch_id": str(self.batch_a.requestid)})
-            for i in range(5)
-        ]
-        queue_a.enqueue_many(datas_a)
-
-        self.assertTrue(self.conn.exists(queue_a.key))
-        self.assertEqual(self.conn.llen(queue_a.key), 5)
-        self.assertIn(queue_a.name, FairQueue.get_active_user_queues(self.conn))
-
-        # Remove the batch jobs
-        FairQueue.remove_batch(
-            self.conn,
-            queue_a.name,
-            str(self.batch_a.requestid),
-            user_id_or_user=self.user_a.id,
+        res1 = feed_zomato_queue(connection=self.conn, broker_connection=self.broker_conn)
+        self.assertEqual(res1["fed_jobs"], 40)
+        self.assertEqual(self.queue.count, 40)
+        self.assertEqual(
+            RestaurantJob.objects.filter(batch=self.batch_a, stage="pending").exclude(celery_task_id="").count(),
+            40,
+        )
+        self.assertEqual(
+            RestaurantJob.objects.filter(batch=self.batch_a, stage="pending", celery_task_id="").count(),
+            5,
         )
 
-        # Queue should be purged and unregistered immediately
-        self.assertEqual(self.conn.llen(queue_a.key), 0)
-        self.assertFalse(self.conn.exists(queue_a.key))
-        self.assertNotIn(queue_a.name, FairQueue.get_active_user_queues(self.conn))
-        self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, queue_a.name))
+        # Second call while 40 tasks are still queued must NOT overfill
+        res2 = feed_zomato_queue(connection=self.conn, broker_connection=self.broker_conn)
+        self.assertEqual(res2["fed_jobs"], 0)
+        self.assertEqual(self.queue.count, 40)
 
-    def test_producer_routes_to_dedicated_user_queue_and_auto_cleans(self):
-        """Phase 7: End-to-end Producer dispatch and URL push to user's dedicated queue."""
-        from scraper_app.producers.producer import dispatch_scrape_request
+        # Simulate 4 tasks popped & completed by workers -> Fair-Feeder tops back up to 40
+        popped_ids = []
+        for _ in range(4):
+            self.broker_conn.lpop(self.root_queue)
+        for job_obj in RestaurantJob.objects.filter(batch=self.batch_a).exclude(celery_task_id="").order_by("id")[:4]:
+            popped_ids.append(job_obj.id)
+        RestaurantJob.objects.filter(id__in=popped_ids).update(stage="completed")
+        self.assertEqual(self.queue.count, 36)
 
+        res3 = feed_zomato_queue(connection=self.conn, broker_connection=self.broker_conn)
+        self.assertEqual(res3["fed_jobs"], 4)
+        self.assertEqual(self.queue.count, 40)
+
+    def test_multi_user_fair_round_robin_interleaving(self):
+        """Two concurrent users divide the 40 global slots equally (20 each), interleaved A/B."""
+        for idx in range(24):
+            RestaurantJob.objects.create(
+                batch=self.batch_a,
+                name=f"Alice Rest {idx}",
+                page_url=f"https://www.zomato.com/a-{idx}",
+                stage="pending",
+            )
+            RestaurantJob.objects.create(
+                batch=self.batch_b,
+                name=f"Bob Rest {idx}",
+                page_url=f"https://www.zomato.com/b-{idx}",
+                stage="pending",
+            )
+
+        res = feed_zomato_queue(connection=self.conn, broker_connection=self.broker_conn)
+        self.assertEqual(res["active_users"], 2)
+        self.assertEqual(res["fed_jobs"], 40)
+        self.assertEqual(self.queue.count, 40)
+
+        queued_batch_ids = [str(kwargs.get("batch_id")) for _, kwargs in self.queue.get_queued_messages()]
+        self.assertEqual(queued_batch_ids.count(str(self.batch_a.requestid)), 20)
+        self.assertEqual(queued_batch_ids.count(str(self.batch_b.requestid)), 20)
+        for i in range(len(queued_batch_ids) - 1):
+            self.assertNotEqual(queued_batch_ids[i], queued_batch_ids[i + 1])
+
+    def test_single_user_rebalances_to_20_20_when_second_user_arrives(self):
+        """User A takes 40 slots alone; once User B arrives and A finishes 15, B receives all 15 freed slots."""
+        for idx in range(45):
+            RestaurantJob.objects.create(
+                batch=self.batch_a,
+                name=f"Alice Dynamic {idx}",
+                page_url=f"https://www.zomato.com/alice-dyn-{idx}",
+                stage="pending",
+            )
+
+        res1 = feed_zomato_queue(connection=self.conn, broker_connection=self.broker_conn)
+        self.assertEqual(res1["fed_jobs"], 40)
+
+        # User B arrives with 24 pending jobs while User A holds 40 queued slots
+        for idx in range(24):
+            RestaurantJob.objects.create(
+                batch=self.batch_b,
+                name=f"Bob Dynamic {idx}",
+                page_url=f"https://www.zomato.com/bob-dyn-{idx}",
+                stage="pending",
+            )
+
+        # Simulate 15 of User A's jobs finishing (leaving 25 in-flight >= 20 fair quota)
+        for _ in range(15):
+            self.broker_conn.lpop(self.root_queue)
+        done_ids = list(
+            RestaurantJob.objects.filter(batch=self.batch_a).exclude(celery_task_id="").order_by("id")[:15].values_list("id", flat=True)
+        )
+        RestaurantJob.objects.filter(id__in=done_ids).update(stage="completed")
+
+        res2 = feed_zomato_queue(connection=self.conn, broker_connection=self.broker_conn)
+        self.assertEqual(res2["active_users"], 2)
+        self.assertEqual(res2["fed_jobs"], 15)
+        queued_batch_ids = [str(kwargs.get("batch_id")) for _, kwargs in self.queue.get_queued_messages()]
+        self.assertEqual(queued_batch_ids.count(str(self.batch_b.requestid)), 15)
+
+    def test_global_bounded_cap_and_rotating_cursor(self):
+        """Many concurrent users never exceed ZOMATO_FAIR_MAX_GLOBAL_QUEUED (40) and cursor advances."""
+        extra_batches = [self.batch_a, self.batch_b]
+        for u_idx in range(4):
+            u = User.objects.create_user(username=f"user_{u_idx}", password="password123")
+            b = ScrapeBatch.objects.create(
+                user=u,
+                city="Pune",
+                location=f"Area {u_idx}",
+                status="processing_restaurants",
+            )
+            extra_batches.append(b)
+
+        for b_idx, batch in enumerate(extra_batches):
+            for j_idx in range(12):
+                RestaurantJob.objects.create(
+                    batch=batch,
+                    name=f"Rest {b_idx}-{j_idx}",
+                    page_url=f"https://www.zomato.com/u{b_idx}-{j_idx}",
+                    stage="pending",
+                )
+
+        res = feed_zomato_queue(
+            connection=self.conn,
+            broker_connection=self.broker_conn,
+            max_global_queued=40,
+        )
+        self.assertEqual(res["active_users"], 6)
+        self.assertEqual(res["fed_jobs"], 40)
+        self.assertEqual(self.queue.count, 40)
+
+        batch_counts = {}
+        for _, kwargs in self.queue.get_queued_messages():
+            bid = str(kwargs.get("batch_id"))
+            batch_counts[bid] = batch_counts.get(bid, 0) + 1
+        self.assertEqual(sum(batch_counts.values()), 40)
+        for batch in extra_batches:
+            self.assertIn(batch_counts.get(str(batch.requestid), 0), (6, 7))
+
+    def test_selective_batch_cleanup_preserves_other_users(self):
+        """clear_batch_from_zomato_queue removes ONLY matching batch_id Celery tasks from 'zomato'."""
+        batch_a2 = ScrapeBatch.objects.create(user=self.user_a, city="Hyderabad", location="Kondapur")
+        with self.assertRaises(ValueError):
+            verify_batch_and_request_ids(batch_id=str(self.batch_a.requestid), request_id=str(batch_a2.requestid))
+        with self.assertRaises(PermissionError):
+            verify_batch_and_request_ids(
+                batch_id=str(self.batch_a.requestid),
+                request_id=str(self.batch_a.requestid),
+                user_id=self.user_b.id,
+            )
+
+        t1 = process_restaurant_task.apply_async(
+            kwargs={"batch_id": str(self.batch_a.requestid), "job_record_id": 1, "restaurant_url": "/a1"},
+            queue="zomato",
+        )
+        t2 = process_restaurant_task.apply_async(
+            kwargs={"batch_id": str(batch_a2.requestid), "job_record_id": 2, "restaurant_url": "/a2"},
+            queue="zomato",
+        )
+        t3 = process_restaurant_task.apply_async(
+            kwargs={"batch_id": str(self.batch_b.requestid), "job_record_id": 3, "restaurant_url": "/b1"},
+            queue="zomato",
+        )
+        self.assertEqual(self.queue.count, 3)
+
+        clr1 = clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=self.batch_a.requestid)
+        self.assertEqual(clr1["cleared_jobs"], 1)
+        remaining_ids = {tid for tid, _ in self.queue.get_queued_messages()}
+        self.assertNotIn(t1.id, remaining_ids)
+        self.assertIn(t2.id, remaining_ids)
+        self.assertIn(t3.id, remaining_ids)
+        self.assertEqual(self.queue.count, 2)
+
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch_a2.requestid)
+        self.assertEqual(self.queue.count, 1)
+
+    def test_producer_routes_to_celery_queues_with_fair_feeder(self):
+        """dispatch_scrape_request routes URL extraction to 'zomato_extraction' and push_urls_to_queue feeds 'zomato'."""
         res = dispatch_scrape_request(
             city="Hyderabad",
             location_raw="Banjara Hills",
             user=self.user_a,
         )
-
-        expected_queue_name = f"user_{self.user_a.id}"
-        self.assertEqual(res["status"], "queued")
-        self.assertEqual(res["queue"], expected_queue_name)
-
-        # Verify User A's dedicated queue is registered in Redis and RQ Dashboard (with rq:queue: prefix)
-        self.assertIn(expected_queue_name, FairQueue.get_active_user_queues(self.conn))
-        self.assertTrue(self.conn.sismember(GLOBAL_QUEUES_KEY, f"rq:queue:{expected_queue_name}"))
-        self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, expected_queue_name))
-
         batch = ScrapeBatch.objects.get(batch_id=res["batch_id"])
-        self.assertEqual(batch.user, self.user_a)
+        self.assertEqual(res["status"], "queued")
+        self.assertEqual(res["queue"], "zomato_extraction")
+        self.assertTrue(res["celery_task_id"])
 
-        # Create 2 restaurant jobs and push them
-        job1 = RestaurantJob.objects.create(batch=batch, name="Rest 1", page_url="http://zomato.com/rest1", stage="pending")
-        job2 = RestaurantJob.objects.create(batch=batch, name="Rest 2", page_url="http://zomato.com/rest2", stage="pending")
+        for idx in range(12):
+            RestaurantJob.objects.create(
+                batch=batch,
+                name=f"Rest {idx}",
+                page_url=f"http://zomato.com/rest-{idx}",
+                stage="pending",
+            )
 
-        push_res = push_urls_to_queue(str(batch.requestid))
-        self.assertEqual(push_res["enqueued_jobs"], 2)
+        push_res = push_urls_to_queue(str(batch.requestid), batch_id=str(batch.batch_id))
+        self.assertEqual(push_res["queue"], "zomato")
+        self.assertEqual(push_res["enqueued_jobs"], 12)
+        self.assertEqual(self.queue.count, 12)
+        self.assertEqual(int(self.broker_conn.llen("zomato_extraction")), 1)
 
-        queue_a = FairQueue.for_user(self.user_a, connection=self.conn)
-        self.assertEqual(queue_a.count, 3)  # 1 url_extractor job + 2 restaurant jobs
-
-        # Dequeue all 3 jobs
-        for _ in range(3):
-            popped = FairQueue.dequeue_any([queue_a], timeout=0, connection=self.conn)
-            self.assertIsNotNone(popped)
-            self.assertEqual(popped[1].name, expected_queue_name)
-
-        # Now queue is completely empty -> verify auto-cleanup
-        self.assertFalse(self.conn.exists(queue_a.key))
-        self.assertFalse(self.conn.exists(f"{queue_a.key}:batches"))
-        self.assertNotIn(expected_queue_name, FairQueue.get_active_user_queues(self.conn))
-        self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, f"rq:queue:{expected_queue_name}"))
-        self.assertFalse(self.conn.sismember(GLOBAL_QUEUES_KEY, expected_queue_name))
-
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch.requestid)

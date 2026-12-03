@@ -13,34 +13,6 @@ from django.db import models
 from django.utils import timezone
 
 
-def generate_location_key(city: str, location: Any) -> str:
-    """
-    Creates a deterministic unique key for the requested location.
-    Used to check if a location has already been scraped in PostgreSQL.
-    Examples:
-        - city='Hyderabad', location='Banjara Hills' -> 'loc_hyderabad_banjara_hills'
-        - city='Bengaluru', location='ALL' -> 'loc_bengaluru_all'
-        - city='Mumbai', location={'entity_id': 123, 'entity_title': 'Bandra'} -> 'loc_mumbai_bandra_123'
-    """
-    clean_city = re.sub(r"[^a-z0-9]+", "_", str(city or "").strip().lower()).strip("_")
-    if isinstance(location, dict):
-        entity_id = location.get("entity_id")
-        title = location.get("entity_title") or location.get("entity_name") or ""
-        clean_title = re.sub(r"[^a-z0-9]+", "_", str(title).strip().lower()).strip("_")
-        if location.get("entity_type") == "all" or clean_title in ("all", "all_locations"):
-            return f"loc_{clean_city}_all"
-        if entity_id:
-            return f"loc_{clean_city}_{clean_title}_{entity_id}"
-        return f"loc_{clean_city}_{clean_title}" if clean_title else f"loc_{clean_city}"
-
-    loc_str = str(location or "").strip()
-    clean_loc = re.sub(r"[^a-z0-9]+", "_", loc_str.lower()).strip("_")
-    if not clean_loc or clean_loc in ("all", "all_locations", f"all_locations_in_{clean_city}"):
-        return f"loc_{clean_city}_all"
-
-    return f"loc_{clean_city}_{clean_loc}"
-
-
 class BatchQuerySet(models.QuerySet):
     """Custom QuerySet enabling transparent query aliases for ScrapeBatch."""
 
@@ -81,17 +53,29 @@ class ScrapeBatch(models.Model):
     Identified by a unique UUID requestid as primary key.
     """
     STATUS_CHOICES = [
-        ("queued", "Queued in RQ"),
+        ("queued", "Queued in Celery"),
         ("in_progress", "In Progress"),
-        ("extracting_urls", "Extracting Restaurant URLs"),
         ("processing_restaurants", "Processing Restaurants & Reviews"),
         ("terminated", "Terminated"),
         ("completed", "Completed"),
         ("failed", "Failed"),
-        ("cached", "Cached Result"),
     ]
 
     requestid = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False, db_index=True, db_column="requestid")
+    celery_task_id = models.CharField(
+        max_length=120,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Latest Celery task ID assigned to this batch",
+    )
+    extraction_task_id = models.CharField(
+        max_length=120,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Celery task ID assigned to URL extraction",
+    )
     user = models.ForeignKey(
         User,
         on_delete=models.SET_NULL,
@@ -105,7 +89,6 @@ class ScrapeBatch(models.Model):
     status = models.CharField(max_length=50, choices=STATUS_CHOICES, default="queued")
     progress = models.IntegerField(default=0, help_text="Progress percentage 0-100")
     total_restaurants = models.IntegerField(default=0, help_text="Total restaurant jobs in this batch")
-    parsed_delivery = models.IntegerField(default=0, help_text="Delivery documents parsed")
     completed_jobs = models.IntegerField(default=0, help_text="Completed restaurant jobs")
     failed_jobs = models.IntegerField(default=0, help_text="Failed jobs after retries")
     fields = models.JSONField(default=list, blank=True, db_column="fields")
@@ -119,8 +102,6 @@ class ScrapeBatch(models.Model):
 
     # Additional metadata fields
     error_message = models.TextField(blank=True, default="")
-    is_cached = models.BooleanField(default=False)
-    location_key = models.CharField(max_length=200, db_index=True, blank=True, default="")
     scraped_details = models.IntegerField(default=0, help_text="Details extracted")
     scraped_reviews = models.IntegerField(default=0, help_text="Reviews extracted")
     updated_at = models.DateTimeField(auto_now=True)
@@ -159,8 +140,7 @@ class ScrapeBatch(models.Model):
         self.fields = val
 
     def __str__(self) -> str:
-        cache_label = " [CACHED]" if self.is_cached else ""
-        return f"{self.requestid} - {self.city} ({self.location}) - {self.status} ({self.progress}%){cache_label}"
+        return f"{self.requestid} - {self.city} ({self.location}) - {self.status} ({self.progress}%)"
 
     @classmethod
     def get_collection_stats(cls, user: Optional[Any] = None) -> Dict[str, int]:
@@ -285,7 +265,13 @@ class RestaurantJob(models.Model):
 
     id = models.BigAutoField(primary_key=True)
     batch = models.ForeignKey(ScrapeBatch, on_delete=models.CASCADE, related_name="jobs", db_column="batch_id")
-    rq_job_id = models.CharField(max_length=120, blank=True, default="", db_index=True)
+    celery_task_id = models.CharField(
+        max_length=120,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Celery task ID assigned to this restaurant pipeline job",
+    )
     restaurant_id = models.BigIntegerField(null=True, blank=True, db_index=True)
     name = models.CharField(max_length=255, blank=True, default="")
     page_url = models.TextField()
@@ -388,10 +374,6 @@ class RestaurantRecord(models.Model):
 
     # Additional structured metadata fields
     restaurant_id = models.BigIntegerField(null=True, blank=True, db_index=True)
-    location_key = models.CharField(max_length=200, db_index=True, blank=True, default="")
-    number_of_pages = models.IntegerField(default=0)
-    pages_scraped = models.IntegerField(default=0)
-    details_data = models.JSONField(default=dict, blank=True, help_text="Normalized sections")
     raw_data = models.JSONField(default=dict, blank=True, help_text="Combined raw API payloads")
     delivery_document = models.JSONField(default=dict, blank=True, help_text="Parsed 32 standard delivery fields")
     created_at = models.DateTimeField(auto_now_add=True)
@@ -465,7 +447,6 @@ class RestaurantRecord(models.Model):
             "name": self.name,
             "city": self.city,
             "location": self.location,
-            "location_key": self.location_key,
             "pageurl": self.pageurl,
             "page_url": self.pageurl,
             "canonical_url": self.canonical_url,
@@ -480,7 +461,6 @@ class RestaurantRecord(models.Model):
             "cost_for_two": self.costof_two,
             "total_reviews": self.total_reviews,
             "reviews": self.reviews,
-            "details_data": self.details_data,
             "status": self.status,
             "scraped_at": self.scraped_at.isoformat() if self.scraped_at else None,
         }
@@ -492,7 +472,6 @@ class RestaurantRecord(models.Model):
         fields: Optional[List[str]] = None,
         limit: Optional[int] = None,
         skip: int = 0,
-        location_key: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Retrieves records directly through the Django RestaurantRecord model.
@@ -501,11 +480,7 @@ class RestaurantRecord(models.Model):
         """
         try:
             qs = cls.objects.all()
-            if location_key:
-                qs = qs.filter(location_key=location_key)
-            elif query:
-                if "location_key" in query:
-                    qs = qs.filter(location_key=query["location_key"])
+            if query:
                 if "batch_id" in query or "requestid" in query or "request_id" in query:
                     target_b = query.get("batch_id") or query.get("requestid") or query.get("request_id")
                     qs_direct = qs.filter(requestid_id=target_b)
@@ -545,7 +520,6 @@ class RestaurantRecord(models.Model):
                 doc["name"] = rec.name or doc.get("name", "")
                 doc["city"] = rec.city or doc.get("city", "")
                 doc["location"] = rec.location or doc.get("location", "")
-                doc["location_key"] = rec.location_key or doc.get("location_key", "")
                 doc["total_reviews"] = rec.total_reviews if rec.total_reviews is not None else doc.get("total_reviews", 0)
                 doc["reviews"] = rec.reviews if rec.reviews else doc.get("reviews", [])
 

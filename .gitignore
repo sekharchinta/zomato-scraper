@@ -36,6 +36,11 @@ venv.bak/
 .env
 .env.local
 .env.*.local
+worker/.env
+!worker/.env.example
+
+# Celery beat state
+celerybeat-schedule*
 
 # Scraped Data Outputs
 output/

@@ -1,0 +1,49 @@
+x-worker-env: &worker-env
+  TZ: Asia/Kolkata
+  TIME_ZONE: Asia/Kolkata
+
+services:
+  extraction-worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: zomato-scraper:latest
+    container_name: zomato-extraction-worker
+    restart: unless-stopped
+    working_dir: /app/worker
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *worker-env
+    command: ["python", "-m", "worker_app.run", "--role", "extraction", "--workers", "2"]
+
+  worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: zomato-scraper:latest
+    container_name: zomato-worker
+    restart: unless-stopped
+    working_dir: /app/worker
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *worker-env
+    command: ["python", "-m", "worker_app.run", "--role", "restaurant", "--workers", "6"]
+
+  scheduler-worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: zomato-scraper:latest
+    container_name: zomato-scheduler-worker
+    restart: unless-stopped
+    working_dir: /app/worker
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *worker-env
+    command: ["python", "-m", "worker_app.run", "--role", "scheduler", "--workers", "2"]

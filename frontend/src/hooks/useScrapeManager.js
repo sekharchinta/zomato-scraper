@@ -157,7 +157,7 @@ export function useScrapeManager({ user, onStatsRefresh } = {}) {
   }, [user?.id, performReset]);
 
   const resetSession = useCallback(() => {
-    const isRunning = ['extracting_urls', 'processing_restaurants', 'fetching_details'].includes(taskStatus);
+    const isRunning = ['processing_restaurants', 'fetching_details'].includes(taskStatus);
 
     if (isRunning) {
       setModalConfig({
@@ -471,7 +471,7 @@ export function useScrapeManager({ user, onStatsRefresh } = {}) {
       return;
     }
 
-    const isRunning = ['extracting_urls', 'processing_restaurants', 'fetching_details', 'queued', 'pending'].includes(taskStatus);
+    const isRunning = ['processing_restaurants', 'fetching_details', 'queued', 'pending'].includes(taskStatus);
     const intervalMs = isRunning ? 1200 : 3500;
 
     tickAutoRefresh();
@@ -589,8 +589,7 @@ export function useScrapeManager({ user, onStatsRefresh } = {}) {
 
           const isCurrentActive =
             currentRequestId &&
-            (taskStatus === 'extracting_urls' ||
-              taskStatus === 'processing_restaurants' ||
+            (taskStatus === 'processing_restaurants' ||
               taskStatus === 'fetching_details' ||
               (taskStatus !== 'completed' && taskStatus !== 'failed' && progressPct < 100));
 
@@ -602,7 +601,11 @@ export function useScrapeManager({ user, onStatsRefresh } = {}) {
               location: newLocation,
               status: 'queued',
               created_at: new Date().toISOString(),
-              time_str: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              time_str: new Date().toLocaleTimeString('en-IN', {
+                hour: '2-digit',
+                minute: '2-digit',
+                timeZone: 'Asia/Kolkata',
+              }),
             };
 
             setQueuedRequests((prev) => {

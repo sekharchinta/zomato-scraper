@@ -1,0 +1,186 @@
+x-app-env: &app-env
+  TZ: Asia/Kolkata
+  TIME_ZONE: Asia/Kolkata
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+
+x-worker-callback-env: &worker-callback-env
+  <<: *app-env
+  BACKEND_INTERNAL_URL: http://backend:8000
+  WORKER_INTERNAL_SECRET: ${WORKER_INTERNAL_SECRET:?Set WORKER_INTERNAL_SECRET in .env}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: zomato-postgres
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Kolkata
+      PGTZ: Asia/Kolkata
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - zomato_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-zomato-scraper}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: zomato-redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    environment:
+      TZ: Asia/Kolkata
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - zomato_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: zomato-scraper:latest
+    container_name: zomato-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      <<: *worker-callback-env
+    command: >
+      sh -c "
+      PGPASSWORD=\"$$POSTGRES_PASSWORD\" psql -h postgres -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -c \"CREATE SCHEMA IF NOT EXISTS $${POSTGRES_SCHEMA:-zomato} AUTHORIZATION $${POSTGRES_USER};\" &&
+      python manage.py migrate --noinput &&
+      exec python manage.py runserver 0.0.0.0:8000
+      "
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/csrf/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  extraction-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: zomato-scraper:latest
+    container_name: zomato-extraction-worker
+    restart: unless-stopped
+    working_dir: /app/worker
+    env_file:
+      - .env
+    environment:
+      <<: *worker-callback-env
+    command: ["python", "-m", "worker_app.run", "--role", "extraction", "--workers", "2"]
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: zomato-scraper:latest
+    container_name: zomato-worker
+    restart: unless-stopped
+    working_dir: /app/worker
+    env_file:
+      - .env
+    environment:
+      <<: *worker-callback-env
+    command: ["python", "-m", "worker_app.run", "--role", "restaurant", "--workers", "6"]
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  scheduler-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: zomato-scraper:latest
+    container_name: zomato-scheduler-worker
+    restart: unless-stopped
+    working_dir: /app/worker
+    env_file:
+      - .env
+    environment:
+      <<: *worker-callback-env
+    command: ["python", "-m", "worker_app.run", "--role", "scheduler", "--workers", "2"]
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: zomato-scraper:latest
+    container_name: zomato-beat
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      <<: *app-env
+    command: ["celery", "-A", "zomato_scraper", "beat", "--loglevel=info", "--pidfile="]
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  flower:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: zomato-scraper:latest
+    container_name: zomato-flower
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      <<: *app-env
+    command: ["celery", "-A", "zomato_scraper", "flower", "--port=5555", "--address=0.0.0.0"]
+    ports:
+      - "5555:5555"
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      extraction-worker:
+        condition: service_started
+      worker:
+        condition: service_started
+      scheduler-worker:
+        condition: service_started
+
+volumes:
+  zomato_pg_data:
+    external: true
+  zomato_redis_data:
+    external: true
