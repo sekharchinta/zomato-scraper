@@ -43,15 +43,14 @@ def run_extract_urls_logic(
     if not check_batch_active(batch_id, "extract_urls_task"):
         return {"status": "terminated", "batch_id": batch_id}
 
-    if task_id:
-        ScrapeBatch.objects.filter(requestid=batch_id).update(
-            extraction_task_id=task_id,
-            updated_at=timezone.now(),
-        )
-
     from scraper_app.views.url_extraction_views import _execute_user_url_extraction
 
     try:
+        if task_id:
+            ScrapeBatch.objects.filter(requestid=batch_id).update(
+                extraction_task_id=task_id,
+                updated_at=timezone.now(),
+            )
         return _execute_user_url_extraction(
             batch_id=batch_id,
             city=city,
@@ -110,13 +109,20 @@ def run_process_restaurant_logic(
             )
         return {"status": "terminated", "batch_id": batch_id, "job_id": job_record_id}
 
-    job_record = RestaurantJob.objects.select_related("batch").filter(id=job_record_id).first() if job_record_id else None
+    job_record = (
+        RestaurantJob.objects.select_related("batch").filter(id=job_record_id, batch_id=batch_id).first()
+        if job_record_id
+        else None
+    )
     effective_resume_stage = resume_stage
 
     if job_record:
         if task_id and job_record.celery_task_id != task_id:
             job_record.celery_task_id = task_id
             job_record.save(update_fields=["celery_task_id", "updated_at"])
+
+        if job_record.stage == "completed":
+            return {"status": "success", "stage": "completed", "job_id": job_record.id, "deduplicated": True}
 
         if job_record.stage == "failed_all_retries":
             return {"status": "failed", "stage": "failed_all_retries", "job_id": job_record.id}

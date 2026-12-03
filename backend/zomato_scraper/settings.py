@@ -82,7 +82,7 @@ ALLOWED_HOSTS = [
     *_split_csv_env('EXTRA_ALLOWED_HOSTS'),
 ]
 
-WORKER_INTERNAL_SECRET = os.getenv('WORKER_INTERNAL_SECRET', 'zomato-internal-worker-secret')
+WORKER_INTERNAL_SECRET = os.getenv('WORKER_INTERNAL_SECRET', '')
 
 ROOT_URLCONF = 'zomato_scraper.urls'
 
@@ -163,15 +163,14 @@ redis_base = (
     f"{REDIS_HOST}:{REDIS_PORT}"
 )
 
-CELERY_BROKER_URL = os.getenv(
-    "CELERY_BROKER_URL",
-    f"{redis_base}/{CELERY_REDIS_DB}",
-)
-
-CELERY_RESULT_BACKEND = os.getenv(
-    "CELERY_RESULT_BACKEND",
-    f"{redis_base}/{CELERY_RESULT_REDIS_DB}",
-)
+if IS_TESTING:
+    if CELERY_REDIS_DB in (1, 3, 4) or CELERY_RESULT_REDIS_DB in (1, 3, 4):
+        raise RuntimeError("Refusing to run tests against live Redis DBs (1, 3, 4).")
+    CELERY_BROKER_URL = os.getenv("TEST_CELERY_BROKER_URL", f"{redis_base}/{CELERY_REDIS_DB}")
+    CELERY_RESULT_BACKEND = os.getenv("TEST_CELERY_RESULT_BACKEND", f"{redis_base}/{CELERY_RESULT_REDIS_DB}")
+else:
+    CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", f"{redis_base}/{CELERY_REDIS_DB}")
+    CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", f"{redis_base}/{CELERY_RESULT_REDIS_DB}")
 
 # Queue names
 CELERY_TASK_DEFAULT_QUEUE = "zomato"

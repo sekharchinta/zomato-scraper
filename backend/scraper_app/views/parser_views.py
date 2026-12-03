@@ -441,17 +441,17 @@ def reparse_delivery_data_for_request(
 
     qs = RestaurantRecord.objects.all()
     if request_id:
-        qs = qs.filter(batch__request_id=str(request_id))
+        qs = qs.filter(requestid_id=str(request_id))
     elif city:
         qs = qs.filter(city__iexact=city)
 
     reparsed_count = 0
     for rec in qs:
-        raw_details = (
-            rec.raw_data.get("restaurant_details") or rec.raw_data.get("details", {})
-            if rec.raw_data
-            else {}
-        )
+        raw_details = None
+        if rec.raw_data and isinstance(rec.raw_data, dict):
+            raw_details = rec.raw_data.get("restaurant_details") or rec.raw_data.get("details")
+        if not raw_details or not isinstance(raw_details, dict):
+            continue
         d_doc = build_delivery_document(
             detail_data=raw_details,
             reviews_data={"reviews": rec.reviews},

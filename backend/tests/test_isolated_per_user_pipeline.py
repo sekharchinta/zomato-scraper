@@ -752,63 +752,63 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
         execute backend logic with valid secret (200), and return 503 when retry is requested.
         """
         from unittest.mock import patch
-        from django.conf import settings
         from rest_framework.test import APIClient
 
         api_client = APIClient()
-        secret = settings.WORKER_INTERNAL_SECRET
-        endpoints = [
-            "/api/internal/worker/extract-urls/",
-            "/api/internal/worker/process-restaurant/",
-            "/api/internal/worker/run-fair-feeder/",
-            "/api/internal/worker/recover-failed/",
-        ]
-        for ep in endpoints:
-            resp_no_hdr = api_client.post(ep, data={}, format="json")
-            self.assertEqual(resp_no_hdr.status_code, 403, f"{ep} should reject missing secret")
-            resp_bad_hdr = api_client.post(ep, data={}, format="json", HTTP_X_WORKER_SECRET="wrong-secret")
-            self.assertEqual(resp_bad_hdr.status_code, 403, f"{ep} should reject invalid secret")
-
-        with patch("scraper_app.views.internal_worker_views.run_extract_urls_logic", return_value={"status": "completed", "batch_id": "b1"}) as m_ext:
-            r = api_client.post(
+        secret = "test-strong-worker-secret-abc123"
+        with self.settings(WORKER_INTERNAL_SECRET=secret):
+            endpoints = [
                 "/api/internal/worker/extract-urls/",
-                data={"batch_id": "b1", "city": "Hyderabad", "task_id": "t1", "retries": 0, "max_retries": 3},
-                format="json",
-                HTTP_X_WORKER_SECRET=secret,
-            )
-            self.assertEqual(r.status_code, 200)
-            self.assertEqual(r.json()["status"], "completed")
-            m_ext.assert_called_once()
-
-        with patch("scraper_app.views.internal_worker_views.run_process_restaurant_logic", return_value={"status": "retry", "countdown": 4, "error": "429"}):
-            r = api_client.post(
                 "/api/internal/worker/process-restaurant/",
-                data={"batch_id": "b1", "job_record_id": 10, "retries": 1, "max_retries": 3},
-                format="json",
-                HTTP_X_WORKER_SECRET=secret,
-            )
-            self.assertEqual(r.status_code, 503)
-            self.assertEqual(r.json()["countdown"], 4)
-
-        with patch("scraper_app.views.internal_worker_views.run_fair_feeder_logic", return_value={"feeder": {"status": "fed", "fed_jobs": 5}}) as m_feed:
-            r = api_client.post(
                 "/api/internal/worker/run-fair-feeder/",
-                data={"jobs_limit": 20},
-                format="json",
-                HTTP_X_WORKER_SECRET=secret,
-            )
-            self.assertEqual(r.status_code, 200)
-            m_feed.assert_called_once_with(jobs_limit=20)
-
-        with patch("scraper_app.views.internal_worker_views.run_recover_failed_logic", return_value={"recovered": 2}) as m_rec:
-            r = api_client.post(
                 "/api/internal/worker/recover-failed/",
-                data={"jobs_limit": 10},
-                format="json",
-                HTTP_X_WORKER_SECRET=secret,
-            )
-            self.assertEqual(r.status_code, 200)
-            m_rec.assert_called_once_with(jobs_limit=10)
+            ]
+            for ep in endpoints:
+                resp_no_hdr = api_client.post(ep, data={}, format="json")
+                self.assertEqual(resp_no_hdr.status_code, 403, f"{ep} should reject missing secret")
+                resp_bad_hdr = api_client.post(ep, data={}, format="json", HTTP_X_WORKER_SECRET="wrong-secret")
+                self.assertEqual(resp_bad_hdr.status_code, 403, f"{ep} should reject invalid secret")
+
+            with patch("scraper_app.views.internal_worker_views.run_extract_urls_logic", return_value={"status": "completed", "batch_id": "b1"}) as m_ext:
+                r = api_client.post(
+                    "/api/internal/worker/extract-urls/",
+                    data={"batch_id": "b1", "city": "Hyderabad", "task_id": "t1", "retries": 0, "max_retries": 3},
+                    format="json",
+                    HTTP_X_WORKER_SECRET=secret,
+                )
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json()["status"], "completed")
+                m_ext.assert_called_once()
+
+            with patch("scraper_app.views.internal_worker_views.run_process_restaurant_logic", return_value={"status": "retry", "countdown": 4, "error": "429"}):
+                r = api_client.post(
+                    "/api/internal/worker/process-restaurant/",
+                    data={"batch_id": "b1", "job_record_id": 10, "retries": 1, "max_retries": 3},
+                    format="json",
+                    HTTP_X_WORKER_SECRET=secret,
+                )
+                self.assertEqual(r.status_code, 503)
+                self.assertEqual(r.json()["countdown"], 4)
+
+            with patch("scraper_app.views.internal_worker_views.run_fair_feeder_logic", return_value={"feeder": {"status": "fed", "fed_jobs": 5}}) as m_feed:
+                r = api_client.post(
+                    "/api/internal/worker/run-fair-feeder/",
+                    data={"jobs_limit": 20},
+                    format="json",
+                    HTTP_X_WORKER_SECRET=secret,
+                )
+                self.assertEqual(r.status_code, 200)
+                m_feed.assert_called_once_with(jobs_limit=20)
+
+            with patch("scraper_app.views.internal_worker_views.run_recover_failed_logic", return_value={"recovered": 2}) as m_rec:
+                r = api_client.post(
+                    "/api/internal/worker/recover-failed/",
+                    data={"jobs_limit": 10},
+                    format="json",
+                    HTTP_X_WORKER_SECRET=secret,
+                )
+                self.assertEqual(r.status_code, 200)
+                m_rec.assert_called_once_with(jobs_limit=10)
 
     def test_12_parallel_url_extraction_uses_processing_restaurants_and_feeds_via_beat(self):
         """
@@ -893,3 +893,140 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
         batch.refresh_from_db()
         self.assertEqual(batch.status, "completed")
         clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch.requestid)
+
+    def test_13_coderabbit_bugfix_regressions(self):
+        """Regression tests covering reparse, all-locations substring, reviews retry checkpoint, redelivery & recovery guards."""
+        from unittest.mock import MagicMock, patch
+        from rest_framework.test import APIClient
+        from scraper_app.tasks import run_process_restaurant_logic
+        from scraper_app.views.base_task_views import RestaurantPipelineOrchestrator
+        from scraper_app.views.parser_views import reparse_delivery_data_for_request
+        from scraper_app.views.producer_views import complete_or_terminate_batch_and_advance
+        from scraper_app.views.restaurant_views import extract_restaurant_details
+        from scraper_app.views.url_extraction_views import _is_all_locations_value
+
+        # 1. Locality substring guard ("Challaghatta" must NOT match "all")
+        self.assertFalse(_is_all_locations_value("Challaghatta", "Bengaluru"))
+        self.assertFalse(_is_all_locations_value("Malleshwaram", "Bengaluru"))
+        self.assertTrue(_is_all_locations_value("All Locations", "Bengaluru"))
+        self.assertTrue(_is_all_locations_value("All Locations in Bengaluru", "Bengaluru"))
+        self.assertTrue(_is_all_locations_value({"entity_type": "all", "entity_title": "All Locations"}, "Bengaluru"))
+
+        # 2. Reparse uses requestid_id (no FieldError) & skips records lacking raw details
+        batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Madhapur",
+            status="processing_restaurants",
+            total_restaurants=2,
+            extraction_task_id="ext-still-running",
+        )
+        rec_with_raw = RestaurantRecord.objects.create(
+            requestid=batch,
+            restaurant_id=7001,
+            name="Valid Cafe",
+            city="Hyderabad",
+            location="Madhapur",
+            pageurl="/hyd/valid-cafe/info",
+            raw_data={"restaurant_details": {"page_data": {"sections": {"SECTION_BASIC_INFO": {"name": "Valid Cafe", "res_id": 7001}, "SECTION_RES_CONTACT": {"address": "Road 1"}}}}},
+            delivery_document={},
+        )
+        rec_without_raw = RestaurantRecord.objects.create(
+            requestid=batch,
+            restaurant_id=7002,
+            name="Keep Doc",
+            city="Hyderabad",
+            location="Madhapur",
+            pageurl="/hyd/keep-doc/info",
+            raw_data={"error": "no raw"},
+            delivery_document={"name": "Keep Doc", "address": "Saved Address"},
+        )
+        reparsed = reparse_delivery_data_for_request(request_id=str(batch.requestid))
+        self.assertEqual(reparsed, 1)
+        rec_with_raw.refresh_from_db()
+        rec_without_raw.refresh_from_db()
+        self.assertEqual(rec_with_raw.delivery_document.get("address"), "Road 1")
+        self.assertEqual(rec_without_raw.delivery_document.get("address"), "Saved Address")
+
+        # 3. Details checkpointed before reviews fails -> resume_stage='reviews_failed' preserves details
+        job = RestaurantJob.objects.create(
+            batch=batch,
+            restaurant_id=7003,
+            name="Checkpoint Grill",
+            page_url="/hyd/checkpoint-grill/info",
+            stage="pending",
+        )
+        detail_payload = {"page_data": {"sections": {"SECTION_BASIC_INFO": {"name": "Checkpoint Grill", "res_id": 7003}, "SECTION_RES_CONTACT": {"address": "99 Cyber Towers"}}}}
+        orch = RestaurantPipelineOrchestrator(scraper_factory=lambda: MagicMock())
+        with patch("scraper_app.views.restaurant_views.extract_restaurant_details", return_value=(detail_payload, 7003, "Checkpoint Grill")), patch(
+            "scraper_app.views.review_views.extract_restaurant_reviews", side_effect=RuntimeError("temp review err")
+        ):
+            with self.assertRaises(RuntimeError):
+                orch.execute(batch_id=str(batch.requestid), job_record_id=job.id, restaurant_url=job.page_url, city="Hyderabad", location="Madhapur")
+
+        with patch("scraper_app.views.restaurant_views.extract_restaurant_details") as m_det, patch(
+            "scraper_app.views.review_views.extract_restaurant_reviews", return_value=[]
+        ):
+            res_resume = orch.execute(
+                batch_id=str(batch.requestid),
+                job_record_id=job.id,
+                restaurant_url=job.page_url,
+                city="Hyderabad",
+                location="Madhapur",
+                resume_stage="reviews_failed",
+            )
+            self.assertEqual(res_resume["status"], "success")
+            m_det.assert_not_called()
+        saved_cp = RestaurantRecord.objects.get(requestid=batch, pageurl=job.page_url)
+        self.assertEqual(saved_cp.address, "99 Cyber Towers")
+
+        # 4. Redelivery on already-completed job returns deduplicated without re-scraping
+        dedup_res = run_process_restaurant_logic(batch_id=str(batch.requestid), job_record_id=job.id, restaurant_url=job.page_url)
+        self.assertTrue(dedup_res.get("deduplicated"))
+
+        # 5. ReviewTaskExecuteAPIView does not mutate completed job to processing_reviews
+        api_client = APIClient()
+        api_client.force_authenticate(user=self.user_a)
+        with patch("scraper_app.views.review_views.extract_restaurant_reviews", return_value=[]):
+            probe_resp = api_client.post(f"/api/tasks/reviews/{job.id}/")
+            self.assertEqual(probe_resp.status_code, 200)
+        job.refresh_from_db()
+        self.assertEqual(job.stage, "completed")
+
+        # 6. Final failure while extraction_task_id is active must NOT finalize batch; stale zomato_failed marker must NOT kill pending retry
+        job_pending_retry = RestaurantJob.objects.create(
+            batch=batch,
+            name="Pending Retry",
+            page_url="/hyd/pending-retry/info",
+            stage="pending",
+            secondary_attempt_done=True,
+        )
+        self.broker_conn.rpush("zomato_failed", f'{{"job_record_id": {job_pending_retry.id}, "batch_id": "{batch.requestid}"}}')
+        handler = FailedJobsHandler(queues=["zomato"])
+        handler.process_failed_jobs(batch_id=str(batch.requestid))
+        job_pending_retry.refresh_from_db()
+        self.assertEqual(job_pending_retry.stage, "pending")
+
+        job_perm = RestaurantJob.objects.create(batch=batch, name="Perm Fail", page_url="/hyd/perm-fail/info", stage="details_failed")
+        batch.total_restaurants = 2
+        batch.save(update_fields=["total_restaurants"])
+        handler.handle_final_failure_record(job_perm, error="fail")
+        batch.refresh_from_db()
+        self.assertEqual(batch.status, "processing_restaurants")  # still active because extraction_task_id != ""
+
+        # 7. Non-dict JSON list from Zomato API falls through instead of crashing .get()
+        mock_scraper = MagicMock()
+        list_resp = MagicMock()
+        list_resp.status_code = 200
+        list_resp.json.return_value = ["unexpected-list"]
+        mock_scraper.session.get.return_value = list_resp
+        mock_scraper.ensure_csrf_token.return_value = "csrf"
+        details_out, _, _ = extract_restaurant_details("/hyd/bad-shape/info", scraper=mock_scraper, max_retries=1)
+        self.assertIsNone(details_out)
+
+        # 8. complete_or_terminate_batch_and_advance cannot overwrite 'terminated' with 'completed'
+        batch.status = "terminated"
+        batch.save(update_fields=["status"])
+        self.assertIsNone(complete_or_terminate_batch_and_advance(batch, status="completed"))
+        batch.refresh_from_db()
+        self.assertEqual(batch.status, "terminated")

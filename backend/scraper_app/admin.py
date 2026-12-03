@@ -514,7 +514,7 @@ class ZomatoPeriodicTaskAdmin(BasePeriodicTaskAdmin):
     def recover_failed_now(self, request, queryset):
         from scraper_app.views.failed_jobs_views import FailedJobsHandler
 
-        pt = queryset.filter(name="recover-failed-jobs-every-5-minutes").first()
+        pt = PeriodicTask.objects.filter(name="recover-failed-jobs-every-5-minutes").first()
         limit = None
         if pt and pt.kwargs:
             try:

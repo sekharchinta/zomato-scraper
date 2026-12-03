@@ -340,8 +340,8 @@ def resolve_locations_list(
             stored_loc = None
             if request_id:
                 stored_loc = LatLongData.objects.filter(requestid=request_id, entity_title__iexact=loc_title).first()
-            if not stored_loc:
-                stored_loc = LatLongData.objects.filter(entity_title__iexact=loc_title).first()
+            if not stored_loc and city:
+                stored_loc = LatLongData.objects.filter(city__iexact=city, entity_title__iexact=loc_title).first()
 
             if stored_loc:
                 locations_list = [
@@ -434,8 +434,12 @@ def dispatch_scrape_request(
 
     if (lat is None or lon is None) and not rest_url_str:
         stored_coord = LatLongData.objects.filter(requestid=batch_uuid).exclude(latitude__isnull=True).first()
-        if not stored_coord and location_title:
-            stored_coord = LatLongData.objects.filter(entity_title__iexact=location_title).exclude(latitude__isnull=True).first()
+        if not stored_coord and location_title and city_str:
+            stored_coord = (
+                LatLongData.objects.filter(city__iexact=city_str, entity_title__iexact=location_title)
+                .exclude(latitude__isnull=True)
+                .first()
+            )
         if not stored_coord and city_str:
             stored_coord = LatLongData.objects.filter(search_query__iexact=city_str).exclude(latitude__isnull=True).first()
         if stored_coord:
@@ -638,6 +642,19 @@ def start_queued_batch(queued_batch: Any) -> Dict[str, Any]:
                         "batch_id": batch_id_str,
                         "celery_task_id": queued_batch.extraction_task_id,
                     }
+            try:
+                from celery.result import AsyncResult
+                from zomato_scraper.celery import app as celery_app
+
+                if AsyncResult(queued_batch.extraction_task_id, app=celery_app).state in ("STARTED", "RETRY"):
+                    return {
+                        "status": "success",
+                        "message": f"Batch {batch_id_str} extraction task already active",
+                        "batch_id": batch_id_str,
+                        "celery_task_id": queued_batch.extraction_task_id,
+                    }
+            except Exception:
+                pass
 
         queued_batch.status = "processing_restaurants"
         queued_batch.started_at = timezone.now()
@@ -676,17 +693,32 @@ def complete_or_terminate_batch_and_advance(
     from Redis (leaving other running batches/users untouched), and advances any queued
     batch belonging strictly to the SAME user.
     """
-    batch.refresh_from_db()
-    batch.status = status
+    now_ts = timezone.now()
     if status == "completed":
-        batch.progress = 100
-    if status in ("completed", "failed", "terminated"):
-        batch.extraction_task_id = ""
-    if not batch.completed_at:
-        batch.completed_at = timezone.now()
-    if error_message:
-        batch.error_message = error_message
-    batch.save(update_fields=["status", "progress", "extraction_task_id", "completed_at", "error_message", "updated_at"])
+        updated = (
+            ScrapeBatch.objects.filter(pk=batch.pk)
+            .exclude(status__in=["terminated", "failed", "completed"])
+            .update(
+                status="completed",
+                progress=100,
+                extraction_task_id="",
+                completed_at=batch.completed_at or now_ts,
+                updated_at=now_ts,
+            )
+        )
+        batch.refresh_from_db()
+        if updated == 0:
+            return None
+    else:
+        batch.refresh_from_db()
+        batch.status = status
+        if status in ("failed", "terminated"):
+            batch.extraction_task_id = ""
+        if not batch.completed_at:
+            batch.completed_at = now_ts
+        if error_message:
+            batch.error_message = error_message
+        batch.save(update_fields=["status", "progress", "extraction_task_id", "completed_at", "error_message", "updated_at"])
 
     if status in ("completed", "failed", "terminated"):
         try:

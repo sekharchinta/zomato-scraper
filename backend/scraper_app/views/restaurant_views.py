@@ -59,8 +59,10 @@ def extract_restaurant_details(
             )
             if resp.status_code == 200:
                 try:
-                    restaurant_details_raw = resp.json()
-                    break
+                    parsed_json = resp.json()
+                    if isinstance(parsed_json, dict) and parsed_json:
+                        restaurant_details_raw = parsed_json
+                        break
                 except Exception:
                     pass
             elif resp.status_code == 401 and attempt < max_retries:

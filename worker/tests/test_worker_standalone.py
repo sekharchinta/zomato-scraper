@@ -108,7 +108,8 @@ class TestPureCeleryWorkerPackage(unittest.TestCase):
 
         calls = []
 
-        def _fake_post(url, json=None, headers=None, timeout=None):
+        def _fake_post(url, json=None, headers=None, timeout=None, allow_redirects=True):
+            self.assertFalse(allow_redirects)
             calls.append((url, json, headers, timeout))
             return ok_resp
 
@@ -166,7 +167,9 @@ class TestPureCeleryWorkerPackage(unittest.TestCase):
         resp_503.status_code = 503
         resp_503.json.return_value = {"status": "retry", "countdown": 7, "error": "Transient Zomato 429"}
 
-        with patch("worker_app.tasks.requests.post", return_value=resp_503):
+        with patch.dict("os.environ", {"WORKER_INTERNAL_SECRET": "test-secret-123"}), patch(
+            "worker_app.tasks.requests.post", return_value=resp_503
+        ):
             with self.assertRaises(_RetryTriggered):
                 worker_tasks._dispatch_to_backend(
                     fake_task,
@@ -178,7 +181,9 @@ class TestPureCeleryWorkerPackage(unittest.TestCase):
         self.assertEqual(fake_task.retry.call_args.kwargs["countdown"], 7)
 
         fake_task.retry.reset_mock()
-        with patch("worker_app.tasks.requests.post", side_effect=requests.ConnectionError("connection reset")):
+        with patch.dict("os.environ", {"WORKER_INTERNAL_SECRET": "test-secret-123"}), patch(
+            "worker_app.tasks.requests.post", side_effect=requests.ConnectionError("connection reset")
+        ):
             with self.assertRaises(_RetryTriggered):
                 worker_tasks._dispatch_to_backend(
                     fake_task,
@@ -193,7 +198,9 @@ class TestPureCeleryWorkerPackage(unittest.TestCase):
         resp_500 = MagicMock()
         resp_500.status_code = 500
         resp_500.json.return_value = {"status": "failed", "retry": False, "error": "Exhausted retries"}
-        with patch("worker_app.tasks.requests.post", return_value=resp_500):
+        with patch.dict("os.environ", {"WORKER_INTERNAL_SECRET": "test-secret-123"}), patch(
+            "worker_app.tasks.requests.post", return_value=resp_500
+        ):
             with self.assertRaises(RuntimeError) as ctx:
                 worker_tasks._dispatch_to_backend(
                     fake_task,
@@ -203,6 +210,33 @@ class TestPureCeleryWorkerPackage(unittest.TestCase):
                 )
         self.assertIn("Exhausted retries", str(ctx.exception))
         fake_task.retry.assert_not_called()
+
+    def test_06_fail_closed_without_secret_or_with_tls_required(self):
+        """Missing WORKER_INTERNAL_SECRET or plaintext URL with WORKER_REQUIRE_TLS=true fails without HTTP call."""
+        fake_task = MagicMock()
+        fake_task.request.id = "celery-task-sec"
+        fake_task.request.retries = 0
+        fake_task.max_retries = 3
+
+        with patch.dict("os.environ", {"WORKER_INTERNAL_SECRET": ""}, clear=False), patch(
+            "worker_app.tasks.requests.post"
+        ) as m_post:
+            with self.assertRaises(RuntimeError):
+                worker_tasks._dispatch_to_backend(fake_task, "/api/internal/worker/run-fair-feeder/", {})
+            m_post.assert_not_called()
+
+        with patch.dict(
+            "os.environ",
+            {
+                "WORKER_INTERNAL_SECRET": "strong-secret",
+                "BACKEND_INTERNAL_URL": "http://remote.example.com:8000",
+                "WORKER_REQUIRE_TLS": "true",
+            },
+            clear=False,
+        ), patch("worker_app.tasks.requests.post") as m_post:
+            with self.assertRaises(RuntimeError):
+                worker_tasks._dispatch_to_backend(fake_task, "/api/internal/worker/run-fair-feeder/", {})
+            m_post.assert_not_called()
 
 
 if __name__ == "__main__":

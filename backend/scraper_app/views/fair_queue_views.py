@@ -146,10 +146,12 @@ class FairQueue:
         except Exception:
             return 0
 
-    def get_queued_messages(self) -> List[Tuple[str, Dict[str, Any]]]:
+    def get_queued_messages(self, raise_on_error: bool = False) -> List[Tuple[str, Dict[str, Any]]]:
         try:
             raw_items = self.broker_connection.lrange(self.name, 0, -1)
         except Exception:
+            if raise_on_error:
+                raise
             return []
         return [_parse_celery_message(item) for item in raw_items]
 
@@ -197,10 +199,11 @@ def get_configured_max_queue_jobs(connection: Optional[Redis] = None) -> int:
 
 
 def set_configured_max_queue_jobs(max_jobs: Optional[int], connection: Optional[Redis] = None) -> int:
-    """Stores or resets the manual queue limit in Redis and `PeriodicTask.kwargs`."""
+    """Stores or resets the manual queue limit in Redis and `PeriodicTask.kwargs` atomically."""
     default_cap = int(getattr(settings, "ZOMATO_FAIR_MAX_GLOBAL_QUEUED", DEFAULT_FAIR_MAX_GLOBAL_QUEUED))
     conn = connection or get_redis_connection()
     target = default_cap if max_jobs is None else max(MIN_MANUAL_QUEUE_JOBS, min(int(max_jobs), MAX_MANUAL_QUEUE_JOBS))
+    prev_redis_val = conn.get(FAIR_FEEDER_MAX_JOBS_KEY)
     if max_jobs is None:
         conn.delete(FAIR_FEEDER_MAX_JOBS_KEY)
     else:
@@ -220,7 +223,11 @@ def set_configured_max_queue_jobs(max_jobs: Optional[int], connection: Optional[
             pt.kwargs = json.dumps(kw)
             pt.save(update_fields=["kwargs", "date_changed"])
     except Exception:
-        pass
+        if prev_redis_val is None:
+            conn.delete(FAIR_FEEDER_MAX_JOBS_KEY)
+        else:
+            conn.set(FAIR_FEEDER_MAX_JOBS_KEY, prev_redis_val)
+        raise
     return target
 
 
@@ -247,7 +254,7 @@ def _release_orphaned_pending_jobs(
     try:
         queued_ids = {
             tid
-            for tid, _ in FairQueue(root_name, broker_connection=broker_connection).get_queued_messages()
+            for tid, _ in FairQueue(root_name, broker_connection=broker_connection).get_queued_messages(raise_on_error=True)
             if tid
         }
     except Exception:
@@ -260,7 +267,7 @@ def _release_orphaned_pending_jobs(
         AsyncResult = None
         celery_app = None
 
-    released_ids: List[int] = []
+    released_pairs: List[Tuple[int, str]] = []
     for job in stale_candidates:
         tid = str(job.celery_task_id or "").strip()
         if not tid or tid in queued_ids:
@@ -271,22 +278,32 @@ def _release_orphaned_pending_jobs(
                     continue
             except Exception:
                 pass
-        released_ids.append(job.id)
+        released_pairs.append((job.id, tid))
 
-    if not released_ids:
+    if not released_pairs:
         return 0
 
-    updated = RestaurantJob.objects.filter(id__in=released_ids, stage="pending").update(
-        celery_task_id="",
-        updated_at=timezone.now(),
-    )
+    now_ts = timezone.now()
+    updated = 0
+    for job_id, old_tid in released_pairs:
+        updated += int(
+            RestaurantJob.objects.filter(
+                id=job_id,
+                stage="pending",
+                celery_task_id=old_tid,
+                updated_at__lt=cutoff,
+            ).update(
+                celery_task_id="",
+                updated_at=now_ts,
+            )
+        )
     if updated:
         logger.warning(
             "[FAIR_FEEDER] Released %d orphaned pending job(s) missing from '%s' back to staging.",
             updated,
             root_name,
         )
-    return int(updated)
+    return updated
 
 
 def feed_zomato_queue(
@@ -416,7 +433,10 @@ def feed_zomato_queue(
                     break
 
             dispatched_jobs: List[RestaurantJob] = []
-            now_ts = timezone.now()
+
+        # Publish outside DB transaction rollback risk; persist accepted task IDs in finally
+        now_ts = timezone.now()
+        try:
             for job_record in chosen_jobs:
                 batch = job_record.batch
                 async_res = process_restaurant_task.apply_async(
@@ -434,7 +454,7 @@ def feed_zomato_queue(
                 job_record.celery_task_id = str(async_res.id)
                 job_record.updated_at = now_ts
                 dispatched_jobs.append(job_record)
-
+        finally:
             if dispatched_jobs:
                 RestaurantJob.objects.bulk_update(dispatched_jobs, ["celery_task_id", "updated_at"], batch_size=500)
 

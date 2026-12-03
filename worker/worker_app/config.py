@@ -63,8 +63,9 @@ def get_celery_urls() -> Dict[str, str]:
 def get_backend_callback_config() -> Dict[str, Any]:
     return {
         "base_url": str(os.getenv("BACKEND_INTERNAL_URL", "http://127.0.0.1:8000")).rstrip("/"),
-        "secret": str(os.getenv("WORKER_INTERNAL_SECRET", "zomato-internal-worker-secret")),
+        "secret": str(os.getenv("WORKER_INTERNAL_SECRET", "")).strip(),
         "timeout": int(os.getenv("WORKER_BACKEND_TIMEOUT", "600")),
+        "require_tls": str(os.getenv("WORKER_REQUIRE_TLS", "false")).strip().lower() in ("1", "true", "yes", "on"),
     }
 
 

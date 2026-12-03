@@ -6,7 +6,7 @@ x-app-env: &app-env
   REDIS_HOST: redis
   REDIS_PORT: "6379"
   BACKEND_INTERNAL_URL: http://backend:8000
-  WORKER_INTERNAL_SECRET: ${WORKER_INTERNAL_SECRET:-zomato-internal-worker-secret}
+  WORKER_INTERNAL_SECRET: ${WORKER_INTERNAL_SECRET:?Set WORKER_INTERNAL_SECRET in .env}
 
 services:
   postgres:
@@ -19,7 +19,7 @@ services:
       TZ: Asia/Kolkata
       PGTZ: Asia/Kolkata
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - zomato_pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -33,7 +33,7 @@ services:
     container_name: zomato-redis
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     environment:
       TZ: Asia/Kolkata
     command: ["redis-server", "--appendonly", "yes"]

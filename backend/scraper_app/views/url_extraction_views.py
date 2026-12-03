@@ -36,6 +36,26 @@ from scraper_app.views.base_views import BatchLookupMixin
 logger = logging.getLogger("url_extractor")
 
 
+class _SearchUpstreamError(RuntimeError):
+    """Raised when Zomato search endpoint fails before returning a valid JSON page."""
+
+
+def _is_all_locations_value(location_raw: Any, city: str = "") -> bool:
+    """Explicitly detects city-wide 'All Locations' selection without substring false positives."""
+    if isinstance(location_raw, dict):
+        if str(location_raw.get("entity_type") or "").strip().lower() == "all":
+            return True
+        title = str(location_raw.get("entity_title") or location_raw.get("entity_name") or "").strip().lower()
+        return title in ("all", "all locations") or title.startswith("all locations in ")
+    if isinstance(location_raw, str):
+        clean = location_raw.strip().lower()
+        if not clean:
+            return True
+        city_clean = str(city or "").strip().lower()
+        return clean in ("all", "all locations", f"all locations in {city_clean}") or clean.startswith("all locations in ")
+    return not bool(location_raw)
+
+
 class UserURLExtractor:
     """
     Isolated per-user URL Extractor.
@@ -121,15 +141,11 @@ def _execute_user_url_extraction(
     if not locations_list:
         from scraper_app.views.producer_views import resolve_locations_list
 
-        is_all = False
-        if isinstance(location_raw, str) and "all" in location_raw.lower():
-            is_all = True
-        elif not location_raw:
-            is_all = True
+        is_all = _is_all_locations_value(location_raw, city)
         locations_list = resolve_locations_list(city, location_raw, is_all, request_id=batch.requestid)
 
     loc_count = len(locations_list)
-    is_all_batch = loc_count > 1 or (isinstance(location_title, str) and "all" in location_title.lower())
+    is_all_batch = loc_count > 1 or _is_all_locations_value(location_title, city)
     logger.info(
         "[URL_EXTRACTOR] Starting URL extraction for batch %s (%s, %s)",
         batch_id,
@@ -139,6 +155,8 @@ def _execute_user_url_extraction(
 
     scraper = get_active_scraper()
     total_discovered_urls = 0
+    terminated_mid_run = False
+    upstream_errors: List[str] = []
 
     try:
         city_curr_data: Dict[str, Any] = {}
@@ -225,17 +243,36 @@ def _execute_user_url_extraction(
             except Exception as latlong_err:
                 logger.warning("[URL_EXTRACTOR] Error recording latlong to PostgreSQL: %s", latlong_err)
 
-            discovered = _scrape_location_coordinates(
-                scraper=scraper,
-                batch=batch,
-                resolved_loc=resolved_loc,
-                loc_name=loc_name,
-                city=city,
-                is_all_batch=is_all_batch,
-                max_pages=max_pages,
-            )
-            total_discovered_urls += discovered
+            try:
+                discovered = _scrape_location_coordinates(
+                    scraper=scraper,
+                    batch=batch,
+                    resolved_loc=resolved_loc,
+                    loc_name=loc_name,
+                    city=city,
+                    is_all_batch=is_all_batch,
+                    max_pages=max_pages,
+                )
+                total_discovered_urls += discovered
+            except _SearchUpstreamError as up_err:
+                logger.warning("[URL_EXTRACTOR] Upstream failure for '%s': %s", loc_name, up_err)
+                upstream_errors.append(str(up_err))
 
+            if not check_batch_active(batch.requestid, f"URL extraction after {loc_name}"):
+                terminated_mid_run = True
+                break
+
+        if terminated_mid_run or not check_batch_active(batch.requestid, "Before URL fallback"):
+            scraper.close()
+            ScrapeBatch.objects.filter(pk=batch.pk).update(extraction_task_id="", updated_at=timezone.now())
+            return {
+                "status": "terminated",
+                "batch_id": batch_id,
+                "total_urls": RestaurantJob.objects.filter(batch=batch).count(),
+                "dispatch": None,
+            }
+
+        html_fallback_ok = False
         if total_discovered_urls == 0:
             logger.info("[URL_EXTRACTOR] 0 restaurants discovered via API for %s. Attempting public HTML preloaded fallback...", city)
             try:
@@ -245,6 +282,7 @@ def _execute_user_url_extraction(
                     timeout=10,
                 )
                 if html_resp.status_code == 200:
+                    html_fallback_ok = True
                     state = extract_zomato_preloaded_state(html_resp.text)
                     if state and isinstance(state, dict):
                         pages = state.get("pages", {})
@@ -263,6 +301,9 @@ def _execute_user_url_extraction(
                         res_list = sections.get("SECTION_SEARCH_RESULT", []) if isinstance(sections, dict) else []
                         seen_batch_urls = set(RestaurantJob.objects.filter(batch=batch).values_list("page_url", flat=True))
                         for item in res_list:
+                            if not check_batch_active(batch.requestid, "URL extraction HTML fallback"):
+                                terminated_mid_run = True
+                                break
                             url = extract_restaurant_page_url(item)
                             if not url or url in seen_batch_urls:
                                 continue
@@ -284,18 +325,32 @@ def _execute_user_url_extraction(
 
         scraper.close()
 
+        if terminated_mid_run or not check_batch_active(batch.requestid, "Before extraction finalize"):
+            ScrapeBatch.objects.filter(pk=batch.pk).update(extraction_task_id="", updated_at=timezone.now())
+            return {
+                "status": "terminated",
+                "batch_id": batch_id,
+                "total_urls": RestaurantJob.objects.filter(batch=batch).count(),
+                "dispatch": None,
+            }
+
+        persisted_count = RestaurantJob.objects.filter(batch=batch).count()
+        if persisted_count == 0 and upstream_errors and not html_fallback_ok:
+            raise RuntimeError(f"URL extraction upstream failed: {upstream_errors[0]}")
+
         batch.refresh_from_db()
-        batch.total_restaurants = total_discovered_urls
+        batch.total_restaurants = persisted_count
         batch.extraction_task_id = ""
         batch.save(update_fields=["total_restaurants", "extraction_task_id", "updated_at"])
 
         logger.info(
-            "[URL_EXTRACTOR] Finished extraction: Discovered %d unique restaurant URLs for batch %s in 'zomato_jobs'",
+            "[URL_EXTRACTOR] Finished extraction: Discovered %d new (%d total) unique restaurant URLs for batch %s in 'zomato_jobs'",
             total_discovered_urls,
+            persisted_count,
             batch_id,
         )
 
-        if total_discovered_urls == 0 and not RestaurantJob.objects.filter(batch=batch).exists():
+        if persisted_count == 0:
             from scraper_app.views.producer_views import complete_or_terminate_batch_and_advance
 
             complete_or_terminate_batch_and_advance(batch, status="completed", delay_seconds=1.0)
@@ -419,11 +474,16 @@ def _scrape_location_coordinates(
                     time.sleep(attempt * 0.5)
 
         if not resp or resp.status_code != 200:
+            if page == 1 and discovered_count == 0:
+                code = getattr(resp, "status_code", "unreachable")
+                raise _SearchUpstreamError(f"Search API returned {code} on page 1 for {loc_name}")
             break
 
         try:
             data = resp.json()
-        except Exception:
+        except Exception as json_err:
+            if page == 1 and discovered_count == 0:
+                raise _SearchUpstreamError(f"Invalid search JSON on page 1 for {loc_name}: {json_err}") from json_err
             break
 
         sections = data.get("sections", {})
@@ -583,13 +643,7 @@ class ExtractUrlsAPIView(BatchLookupMixin, APIView):
                 status="processing_restaurants",
             )
 
-        is_all = False
-        if isinstance(location_raw, dict):
-            is_all = location_raw.get("entity_type") == "all" or "all locations" in str(
-                location_raw.get("entity_title") or ""
-            ).lower()
-        elif isinstance(location_raw, str):
-            is_all = "all locations" in location_raw.lower()
+        is_all = _is_all_locations_value(location_raw, batch.city)
 
         locations_list = resolve_locations_list(
             city=batch.city,

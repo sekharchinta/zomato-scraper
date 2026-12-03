@@ -183,13 +183,14 @@ class BaseTask(ABC):
 
     @staticmethod
     def sync_batch_progress(batch: ScrapeBatch) -> ScrapeBatch:
+        from django.db.models import Sum
+
         batch.refresh_from_db()
         batch.completed_jobs = RestaurantJob.objects.filter(batch=batch, stage="completed").count()
         batch.failed_jobs = RestaurantJob.objects.filter(batch=batch, stage="failed_all_retries").count()
         batch.scraped_details = RestaurantRecord.objects.filter(requestid=batch).count()
-        batch.scraped_reviews = sum(
-            len(r.reviews) for r in RestaurantRecord.objects.filter(requestid=batch).only("reviews") if r.reviews
-        )
+        agg = RestaurantRecord.objects.filter(requestid=batch).aggregate(total_reviews_sum=Sum("total_reviews"))
+        batch.scraped_reviews = int(agg.get("total_reviews_sum") or 0)
 
         tot = batch.total_restaurants or 1
         done_count = batch.completed_jobs + batch.failed_jobs
@@ -360,6 +361,16 @@ class RestaurantPipelineOrchestrator(BaseTask):
         restaurant_id: Optional[int] = job_record.restaurant_id
 
         should_skip_details = (resume_stage in ("reviews", "reviews_failed", "details_done")) and bool(restaurant_id)
+        if should_skip_details:
+            existing_rec = RestaurantRecord.objects.filter(requestid=batch, pageurl=clean_path).first()
+            cached_details = (
+                (existing_rec.raw_data or {}).get("restaurant_details")
+                if existing_rec and isinstance(existing_rec.raw_data, dict)
+                else None
+            )
+            if isinstance(cached_details, dict) and cached_details:
+                restaurant_details_raw = cached_details
+
         if not should_skip_details:
             details_res = self.details_task.execute(
                 job_record=job_record,
@@ -372,6 +383,22 @@ class RestaurantPipelineOrchestrator(BaseTask):
                 return {"status": "failed", "stage": details_res["stage"], "job_id": job_record.id}
             restaurant_details_raw = details_res["details"]
             restaurant_id = details_res["restaurant_id"]
+            # Checkpoint details raw payload before reviews so reviews_failed retries keep full details
+            self.upsert_restaurant_record(
+                batch=batch,
+                clean_path=clean_path,
+                record_defaults={
+                    "restaurant_id": restaurant_id,
+                    "name": job_record.name or name or "Restaurant",
+                    "city": city,
+                    "location": location,
+                    "status": "details_done",
+                    "raw_data": {
+                        "restaurant_details": restaurant_details_raw or {},
+                        "page_url": clean_path,
+                    },
+                },
+            )
 
         reviews_res = self.reviews_task.execute(
             batch=batch,
@@ -381,6 +408,9 @@ class RestaurantPipelineOrchestrator(BaseTask):
             scraper=scraper,
             max_review_pages=max_review_pages,
         )
+        if not self.verify_batch_active(batch, f"Before record upsert for {clean_path}"):
+            self.update_job_stage(job_record, "terminated")
+            return {"status": "terminated", "job_id": job_record.id}
         reviews_list = reviews_res["reviews"]
 
         delivery_doc = build_delivery_document(

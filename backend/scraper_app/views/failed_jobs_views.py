@@ -165,97 +165,152 @@ class FailedJobsHandler:
         max_jobs: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
-        Consumes `'zomato_failed'` + recoverable failed DB jobs (up to `max_jobs` if set):
-        - If `not secondary_attempt_done`: resets `retries_count=0`, sets `secondary_attempt_done=True`,
-          and dispatches into `'zomato'` with `resume_stage` (`details_failed` or `reviews_failed`).
+        Consumes `'zomato_failed'` + recoverable failed DB jobs (up to `max_jobs` or queue cap):
+        - If `not secondary_attempt_done`: atomically claims the failed row, resets `retries_count=0`,
+          sets `secondary_attempt_done=True`, and dispatches into `'zomato'` with `resume_stage`.
         - If `secondary_attempt_done`: marks permanently failed (`failed_all_retries`) and saves fallback.
         """
         from scraper_app.tasks import process_restaurant_task
+        from scraper_app.views.fair_queue_views import get_configured_max_queue_jobs, get_redis_connection
 
-        self._sync_orphaned_celery_failures(batch_id=batch_id)
-        popped_ids = self._pop_from_failed_queue(batch_id=batch_id, max_jobs=max_jobs)
+        conn = get_redis_connection()
+        lock = conn.lock("zomato:failed_recovery:lock", timeout=15, blocking_timeout=2)
+        acquired = False
+        try:
+            try:
+                acquired = bool(lock.acquire(blocking=True))
+            except Exception:
+                acquired = False
+            if not acquired:
+                return {
+                    "requeued_count": 0,
+                    "requeued_job_ids": [],
+                    "fallback_saved_count": 0,
+                    "fallback_saved_job_ids": [],
+                    "status": "busy",
+                }
 
-        qs = (
-            RestaurantJob.objects.select_related("batch")
-            .filter(stage__in=RECOVERABLE_FAILED_STAGES)
-            .exclude(batch__status="terminated")
-            .order_by("id")
-        )
-        if batch_id:
-            qs = qs.filter(batch_id=str(batch_id))
+            self._sync_orphaned_celery_failures(batch_id=batch_id)
+            popped_ids = self._pop_from_failed_queue(batch_id=batch_id, max_jobs=max_jobs)
 
-        jobs_by_id: Dict[int, RestaurantJob] = {j.id: j for j in qs}
-        if popped_ids:
-            for j in (
+            qs = (
                 RestaurantJob.objects.select_related("batch")
-                .filter(id__in=popped_ids)
+                .filter(stage__in=RECOVERABLE_FAILED_STAGES)
                 .exclude(batch__status="terminated")
-                .exclude(stage__in=["completed", "failed_all_retries", "terminated"])
-            ):
-                jobs_by_id.setdefault(j.id, j)
+                .order_by("id")
+            )
+            if batch_id:
+                qs = qs.filter(batch_id=str(batch_id))
 
-        requeued_jobs: List[str] = []
-        fallback_saved_jobs: List[str] = []
-        seen_ids: Set[int] = set()
-        queue_name = self.queues[0] if self.queues else FairQueue.get_root_queue_name()
+            jobs_by_id: Dict[int, RestaurantJob] = {j.id: j for j in qs}
+            if popped_ids:
+                for j in (
+                    RestaurantJob.objects.select_related("batch")
+                    .filter(id__in=popped_ids, stage__in=RECOVERABLE_FAILED_STAGES)
+                    .exclude(batch__status="terminated")
+                ):
+                    jobs_by_id.setdefault(j.id, j)
 
-        for job_id in sorted(jobs_by_id.keys()):
-            if max_jobs is not None and max_jobs > 0 and (len(requeued_jobs) + len(fallback_saved_jobs)) >= max_jobs:
-                break
-            if job_id in seen_ids:
-                continue
-            seen_ids.add(job_id)
-            job_record = jobs_by_id[job_id]
-            batch = job_record.batch
-            if not batch or batch.status == "terminated":
-                continue
+            requeued_jobs: List[str] = []
+            fallback_saved_jobs: List[str] = []
+            seen_ids: Set[int] = set()
+            queue_name = self.queues[0] if self.queues else FairQueue.get_root_queue_name()
 
-            if job_record.secondary_attempt_done:
-                self.handle_final_failure_record(
-                    job_record,
-                    error=job_record.error_message or f"Exhausted primary and secondary {MAX_JOB_RETRIES}-retry cycles",
+            broker_conn = get_celery_broker_connection()
+            try:
+                current_queued = int(broker_conn.llen(queue_name))
+            except Exception:
+                current_queued = 0
+            global_cap = get_configured_max_queue_jobs(connection=conn)
+            effective_requeue_cap = (
+                max_jobs if (max_jobs is not None and max_jobs > 0) else max(0, global_cap - current_queued)
+            )
+
+            for job_id in sorted(jobs_by_id.keys()):
+                if max_jobs is not None and max_jobs > 0 and (len(requeued_jobs) + len(fallback_saved_jobs)) >= max_jobs:
+                    break
+                if job_id in seen_ids:
+                    continue
+                seen_ids.add(job_id)
+                job_record = jobs_by_id[job_id]
+                batch = job_record.batch
+                if not batch or batch.status == "terminated":
+                    continue
+
+                if job_record.secondary_attempt_done:
+                    self.handle_final_failure_record(
+                        job_record,
+                        error=job_record.error_message or f"Exhausted primary and secondary {MAX_JOB_RETRIES}-retry cycles",
+                    )
+                    fallback_saved_jobs.append(str(job_record.id))
+                    continue
+
+                if len(requeued_jobs) >= effective_requeue_cap:
+                    continue
+
+                orig_stage = job_record.stage
+                resume_stage = "reviews_failed" if orig_stage == "reviews_failed" else "details_failed"
+                claimed = RestaurantJob.objects.filter(
+                    id=job_record.id,
+                    stage__in=RECOVERABLE_FAILED_STAGES,
+                    secondary_attempt_done=False,
+                ).update(
+                    secondary_attempt_done=True,
+                    retries_count=0,
+                    stage="pending",
+                    updated_at=timezone.now(),
                 )
-                fallback_saved_jobs.append(str(job_record.id))
-                continue
+                if claimed != 1:
+                    continue
 
-            resume_stage = "reviews_failed" if job_record.stage == "reviews_failed" else "details_failed"
-            job_record.secondary_attempt_done = True
-            job_record.retries_count = 0
-            job_record.stage = "pending"
+                try:
+                    async_res = process_restaurant_task.apply_async(
+                        kwargs={
+                            "batch_id": str(batch.requestid),
+                            "job_record_id": job_record.id,
+                            "restaurant_url": job_record.page_url,
+                            "name": job_record.name,
+                            "city": batch.city,
+                            "location": batch.location,
+                            "max_review_pages": 10,
+                            "resume_stage": resume_stage,
+                        },
+                        queue=queue_name,
+                    )
+                except Exception:
+                    RestaurantJob.objects.filter(id=job_record.id, stage="pending").update(
+                        secondary_attempt_done=False,
+                        stage=orig_stage,
+                        updated_at=timezone.now(),
+                    )
+                    raise
 
-            async_res = process_restaurant_task.apply_async(
-                kwargs={
-                    "batch_id": str(batch.requestid),
-                    "job_record_id": job_record.id,
-                    "restaurant_url": job_record.page_url,
-                    "name": job_record.name,
-                    "city": batch.city,
-                    "location": batch.location,
-                    "max_review_pages": 10,
-                    "resume_stage": resume_stage,
-                },
-                queue=queue_name,
-            )
-            job_record.celery_task_id = str(async_res.id)
-            job_record.save(
-                update_fields=["secondary_attempt_done", "retries_count", "stage", "celery_task_id", "updated_at"]
-            )
-            requeued_jobs.append(str(async_res.id))
-            logger.info(
-                "[RECOVERY] Dispatched failed job %d (task=%s, resume_stage=%s) from '%s' to '%s'",
-                job_record.id,
-                async_res.id,
-                resume_stage,
-                self.failed_queue,
-                queue_name,
-            )
+                RestaurantJob.objects.filter(id=job_record.id).update(
+                    celery_task_id=str(async_res.id),
+                    updated_at=timezone.now(),
+                )
+                requeued_jobs.append(str(async_res.id))
+                logger.info(
+                    "[RECOVERY] Dispatched failed job %d (task=%s, resume_stage=%s) from '%s' to '%s'",
+                    job_record.id,
+                    async_res.id,
+                    resume_stage,
+                    self.failed_queue,
+                    queue_name,
+                )
 
-        return {
-            "requeued_count": len(requeued_jobs),
-            "requeued_job_ids": requeued_jobs,
-            "fallback_saved_count": len(fallback_saved_jobs),
-            "fallback_saved_job_ids": fallback_saved_jobs,
-        }
+            return {
+                "requeued_count": len(requeued_jobs),
+                "requeued_job_ids": requeued_jobs,
+                "fallback_saved_count": len(fallback_saved_jobs),
+                "fallback_saved_job_ids": fallback_saved_jobs,
+            }
+        finally:
+            if acquired:
+                try:
+                    lock.release()
+                except Exception:
+                    pass
 
     def process_failed_jobs_for_batch(self, batch_id: str) -> Dict[str, Any]:
         """Requeues recoverable failed jobs for a specific batch or finalizes it if settled."""
@@ -279,7 +334,12 @@ class FailedJobsHandler:
                 RestaurantJob.objects.filter(batch=batch, stage="completed").count()
                 + RestaurantJob.objects.filter(batch=batch, stage="failed_all_retries").count()
             )
-            if batch.total_restaurants > 0 and done >= batch.total_restaurants and batch.status != "completed":
+            if (
+                not str(batch.extraction_task_id or "").strip()
+                and batch.total_restaurants > 0
+                and done >= batch.total_restaurants
+                and batch.status != "completed"
+            ):
                 BaseTask.sync_batch_progress(batch)
                 from scraper_app.views.producer_views import complete_or_terminate_batch_and_advance
 
@@ -322,6 +382,7 @@ class FailedJobsHandler:
             )
         except Exception as db_err:
             logger.error("[FAILED_JOBS] Error persisting fallback record: %s", db_err)
+            raise
 
     def handle_final_failure_record(self, job_record: RestaurantJob, error: str = "") -> None:
         """Marks a job permanently failed (`failed_all_retries`), saves fallback record, and settles batch."""
@@ -342,7 +403,12 @@ class FailedJobsHandler:
             try:
                 batch = BaseTask.sync_batch_progress(batch)
                 done = batch.completed_jobs + batch.failed_jobs
-                if batch.total_restaurants > 0 and done >= batch.total_restaurants and batch.status != "completed":
+                if (
+                    not str(batch.extraction_task_id or "").strip()
+                    and batch.total_restaurants > 0
+                    and done >= batch.total_restaurants
+                    and batch.status != "completed"
+                ):
                     from scraper_app.views.producer_views import complete_or_terminate_batch_and_advance
 
                     complete_or_terminate_batch_and_advance(batch, status="completed", delay_seconds=1.0)

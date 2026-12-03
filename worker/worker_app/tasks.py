@@ -19,6 +19,11 @@ MAX_JOB_RETRIES = get_max_retries()
 def _dispatch_to_backend(task_obj: Any, endpoint_path: str, payload: Dict[str, Any], allow_retry: bool = False) -> Dict[str, Any]:
     """Forwards a Celery task execution payload to the backend worker execution endpoint."""
     cfg = get_backend_callback_config()
+    if not cfg["secret"]:
+        raise RuntimeError("WORKER_INTERNAL_SECRET must be set before dispatching worker callbacks.")
+    if cfg.get("require_tls") and not cfg["base_url"].startswith("https://"):
+        raise RuntimeError(f"WORKER_REQUIRE_TLS is enabled; refusing plaintext backend URL ({cfg['base_url']}).")
+
     url = f"{cfg['base_url']}{endpoint_path}"
     headers = {
         "Content-Type": "application/json",
@@ -35,7 +40,7 @@ def _dispatch_to_backend(task_obj: Any, endpoint_path: str, payload: Dict[str, A
     }
 
     try:
-        resp = requests.post(url, json=body, headers=headers, timeout=cfg["timeout"])
+        resp = requests.post(url, json=body, headers=headers, timeout=cfg["timeout"], allow_redirects=False)
     except requests.RequestException as net_exc:
         if allow_retry and current_retry < max_retries:
             raise task_obj.retry(exc=net_exc, countdown=2**current_retry, max_retries=max_retries)

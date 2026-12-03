@@ -3,6 +3,19 @@
 from django.db import migrations, models
 
 
+def _migrate_details_data_into_raw_data(apps, schema_editor):
+    RestaurantRecord = apps.get_model("scraper_app", "RestaurantRecord")
+    for rec in RestaurantRecord.objects.all().only("id", "details_data", "raw_data"):
+        details_val = getattr(rec, "details_data", None)
+        if not details_val or not isinstance(details_val, dict):
+            continue
+        raw = dict(rec.raw_data) if isinstance(rec.raw_data, dict) else {}
+        if raw.get("restaurant_details") or raw.get("details"):
+            continue
+        raw["restaurant_details"] = {"page_data": {"sections": details_val}}
+        RestaurantRecord.objects.filter(pk=rec.pk).update(raw_data=raw)
+
+
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -10,6 +23,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunPython(_migrate_details_data_into_raw_data, migrations.RunPython.noop),
         migrations.RemoveField(
             model_name="scrapebatch",
             name="is_cached",

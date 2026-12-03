@@ -3,6 +3,14 @@
 from django.db import migrations, models
 
 
+def _reconcile_legacy_extracting_batches(apps, schema_editor):
+    ScrapeBatch = apps.get_model("scraper_app", "ScrapeBatch")
+    ScrapeBatch.objects.filter(status="extracting_urls").update(
+        status="processing_restaurants",
+        extraction_task_id="",
+    )
+
+
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -10,6 +18,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunPython(_reconcile_legacy_extracting_batches, migrations.RunPython.noop),
         migrations.AlterField(
             model_name='scrapebatch',
             name='status',
