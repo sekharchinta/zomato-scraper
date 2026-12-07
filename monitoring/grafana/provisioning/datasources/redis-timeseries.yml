@@ -1,0 +1,20 @@
+apiVersion: 1
+
+deleteDatasources:
+  - name: Prometheus
+    orgId: 1
+
+datasources:
+  - name: RedisTimeSeries
+    uid: eg68ent00tblsb
+    type: redis-datasource
+    access: proxy
+    url: redis://127.0.0.1:6379
+    isDefault: true
+    editable: true
+    jsonData:
+      client: standalone
+      poolSize: 5
+      timeout: 10
+      pingInterval: 0
+      pipelineWindow: 0

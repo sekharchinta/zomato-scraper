@@ -71,3 +71,6 @@ frontend/.vite/
 *.swo
 *~
 .DS_Store
+
+# Local monitoring state and generated data
+.monitoring-data/

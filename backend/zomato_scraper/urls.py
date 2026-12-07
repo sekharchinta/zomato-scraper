@@ -58,6 +58,7 @@ from scraper_app.views.worker_manager_views import (
     WorkerManagerAssignAPIView,
     WorkerManagerStatusAPIView,
 )
+from scraper_app.monitoring_views import redis_timeseries_metrics
 
 # Customize Admin Site Branding
 admin.site.site_header = "Zomato-Scraper Admin Dashboard"
@@ -65,6 +66,14 @@ admin.site.site_title = "Zomato-Scraper Admin"
 admin.site.index_title = "Zomato Scraping & Queue Management"
 
 urlpatterns = [
+    # Internal monitoring endpoint (aggregate metrics only; no user/batch identifiers)
+    # Internal JSON endpoint consumed by the RedisTimeSeries collector.
+    path(
+        "internal/metrics/redis-timeseries/",
+        redis_timeseries_metrics,
+        name="redis_timeseries_metrics",
+    ),
+
     # Main React Single Page Application (SPA)
     path("", react_app_view, name="react_app"),
 

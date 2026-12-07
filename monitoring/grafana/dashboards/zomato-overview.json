@@ -1,0 +1,357 @@
+{
+  "id": null,
+  "uid": "zomato-overview",
+  "title": "Zomato Overview",
+  "tags": [
+    "zomato",
+    "monitoring",
+    "redis-timeseries"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 2,
+  "refresh": "15s",
+  "editable": true,
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Batches by status",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.mrange",
+          "filter": "metric=batches_by_status",
+          "legend": "status",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "title": "Restaurant jobs by stage",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.mrange",
+          "filter": "metric=jobs_by_stage",
+          "legend": "stage",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "title": "Oldest active batch age",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:overview:oldest_active_batch_age_seconds",
+          "legend": "Oldest active batch age",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "title": "Total batches",
+      "type": "stat",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 4,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:overview:batches_total",
+          "legend": "Batches",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "Job retry attempts",
+      "type": "stat",
+      "gridPos": {
+        "x": 16,
+        "y": 8,
+        "w": 4,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:overview:job_retries_total",
+          "legend": "Retries",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 6,
+      "title": "Discovered & stored restaurants",
+      "type": "stat",
+      "gridPos": {
+        "x": 20,
+        "y": 8,
+        "w": 4,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:overview:restaurants_discovered",
+          "legend": "Discovered",
+          "query": "",
+          "type": "timeSeries"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:overview:restaurants_stored",
+          "legend": "Stored",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 7,
+      "title": "Scraped details and reviews",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:overview:details_scraped",
+          "legend": "Details Scraped",
+          "query": "",
+          "type": "timeSeries"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:overview:reviews_scraped",
+          "legend": "Reviews Scraped",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    }
+  ]
+}

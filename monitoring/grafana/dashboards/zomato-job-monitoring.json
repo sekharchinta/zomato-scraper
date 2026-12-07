@@ -1,0 +1,177 @@
+{
+  "id": null,
+  "uid": "4ef26941-2141-47dd-bf74-f641b66c2375",
+  "title": "Zomato - Job Monitoring",
+  "tags": [
+    "zomato",
+    "monitoring",
+    "redis-timeseries"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 41,
+  "version": 1,
+  "refresh": "5s",
+  "editable": true,
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Zomato Job Status (Queued/Success/Failed)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 16,
+        "h": 11
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:jobs:queued",
+          "legend": "Queued Jobs",
+          "query": "",
+          "type": "timeSeries"
+        },
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:jobs:completed",
+          "legend": "Completed Jobs",
+          "query": "",
+          "type": "timeSeries"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:jobs:failed",
+          "legend": "Failed Jobs",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "title": "Zomato Jobs Count",
+      "type": "gauge",
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 8,
+        "h": 11
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:jobs:queued",
+          "legend": "Queued",
+          "query": "",
+          "type": "timeSeries"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:jobs:completed",
+          "legend": "Completed",
+          "query": "",
+          "type": "timeSeries"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:jobs:failed",
+          "legend": "Failed",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "showThresholdLabels": false,
+        "showThresholdMarkers": false
+      }
+    }
+  ]
+}
