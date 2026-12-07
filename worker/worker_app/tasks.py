@@ -11,9 +11,41 @@ import requests
 
 from worker_app.celery_app import celery_app
 from worker_app.config import get_backend_callback_config, get_max_retries
+from decimal import Decimal
+from datetime import date, datetime
+from uuid import UUID
 
 logger = logging.getLogger("worker.tasks")
 MAX_JOB_RETRIES = get_max_retries()
+
+def _json_safe(value):
+    """
+    Recursively convert Python values into JSON-compatible values.
+    Keep Decimal values numeric, rather than converting them to strings.
+    """
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"Non-finite Decimal value: {value}")
+        if value == value.to_integral_value():
+            return int(value)
+        return float(value)
+
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+
+    if isinstance(value, UUID):
+        return str(value)
+
+    if isinstance(value, dict):
+        return {
+            str(key): _json_safe(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+
+    return value
 
 
 def _dispatch_to_backend(task_obj: Any, endpoint_path: str, payload: Dict[str, Any], allow_retry: bool = False) -> Dict[str, Any]:
@@ -40,7 +72,15 @@ def _dispatch_to_backend(task_obj: Any, endpoint_path: str, payload: Dict[str, A
     }
 
     try:
-        resp = requests.post(url, json=body, headers=headers, timeout=cfg["timeout"], allow_redirects=False)
+        safe_body = _json_safe(body)
+
+        resp = requests.post(
+            url,
+            json=safe_body,
+            headers=headers,
+            timeout=cfg["timeout"],
+            allow_redirects=False,
+        )
     except requests.RequestException as net_exc:
         if allow_retry and current_retry < max_retries:
             raise task_obj.retry(exc=net_exc, countdown=2**current_retry, max_retries=max_retries)

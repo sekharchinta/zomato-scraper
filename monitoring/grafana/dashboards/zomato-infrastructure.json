@@ -1,0 +1,373 @@
+{
+  "id": null,
+  "uid": "zomato-infrastructure",
+  "title": "Zomato Infrastructure",
+  "tags": [
+    "zomato",
+    "monitoring",
+    "redis-timeseries"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 2,
+  "refresh": "15s",
+  "editable": true,
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Container CPU usage",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.mrange",
+          "filter": "metric=container_cpu_percent",
+          "legend": "container",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "title": "Container memory working set",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.mrange",
+          "filter": "metric=container_memory_bytes",
+          "legend": "container",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "title": "Redis memory used",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:infra:redis:memory_used_bytes",
+          "legend": "App Redis (Broker/Queues)",
+          "query": "",
+          "type": "timeSeries"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:infra:metrics_redis:memory_used_bytes",
+          "legend": "Metrics RedisTimeSeries",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "title": "PostgreSQL connections & DB size",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:infra:postgres:connections_total",
+          "legend": "Total connections",
+          "query": "",
+          "type": "timeSeries"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:infra:postgres:connections_active",
+          "legend": "Active connections",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "PostgreSQL database size",
+      "type": "stat",
+      "gridPos": {
+        "x": 20,
+        "y": 8,
+        "w": 4,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:infra:postgres:db_size_bytes",
+          "legend": "Database Size",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 6,
+      "title": "Host available memory",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:infra:host:memory_available_bytes",
+          "legend": "Available memory",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "title": "Host CPU & memory utilization (%)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "redis-datasource",
+        "uid": "eg68ent00tblsb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:infra:host:cpu_busy_percent",
+          "legend": "CPU busy (%)",
+          "query": "",
+          "type": "timeSeries"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "command": "ts.range",
+          "keyName": "zomato:infra:host:memory_used_percent",
+          "legend": "Memory used (%)",
+          "query": "",
+          "type": "timeSeries"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    }
+  ]
+}

@@ -22,7 +22,7 @@ services:
       TZ: Asia/Kolkata
       PGTZ: Asia/Kolkata
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${DOCKER_POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - zomato_pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -36,7 +36,7 @@ services:
     container_name: zomato-redis
     restart: unless-stopped
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${DOCKER_REDIS_HOST_PORT:-6380}:6379"
     environment:
       TZ: Asia/Kolkata
     command: ["redis-server", "--appendonly", "yes"]
@@ -179,8 +179,62 @@ services:
       scheduler-worker:
         condition: service_started
 
+  monitoring:
+    build:
+      context: ./monitoring
+      dockerfile: Dockerfile
+    image: zomato-monitoring:latest
+    container_name: zomato-monitoring
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Kolkata
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env before starting Monitoring}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_ROOT_URL: http://localhost:3000
+      DJANGO_METRICS_URL: http://backend:8000/internal/metrics/redis-timeseries/
+      DJANGO_METRICS_SECRET: ${WORKER_INTERNAL_SECRET:?Set WORKER_INTERNAL_SECRET in .env}
+      FLOWER_METRICS_URL: http://flower:5555/metrics
+      APP_REDIS_HOST: redis
+      APP_REDIS_PORT: "6379"
+      APP_REDIS_DB: ${CELERY_REDIS_DB:-3}
+      APP_REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      METRICS_REDIS_HOST: 127.0.0.1
+      METRICS_REDIS_PORT: "6379"
+      METRICS_REDIS_DB: "0"
+      METRICS_INTERVAL_SECONDS: "15"
+      METRICS_RETENTION_MS: "2592000000"
+      METRICS_HTTP_TIMEOUT_SECONDS: "10"
+      DOCKER_SOCKET_PATH: /var/run/docker.sock
+      DOCKER_CONTAINER_PREFIX: zomato-
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - zomato_grafana_data:/var/lib/grafana
+      - zomato_metrics_redis_data:/data
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      flower:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -h 127.0.0.1 -p 6379 ping >/dev/null && curl -fsS http://127.0.0.1:3000/api/health >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
 volumes:
   zomato_pg_data:
     external: true
   zomato_redis_data:
     external: true
+  zomato_grafana_data:
+  zomato_metrics_redis_data:
+    name: zomato_metrics_redis_data
