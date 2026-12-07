@@ -168,7 +168,12 @@ def enqueue_pipeline_restaurant_job(
         queue=target_queue,
     )
     if job_record_id:
-        RestaurantJob.objects.filter(id=job_record_id).update(
+        RestaurantJob.objects.filter(id=job_record_id, stage="pending").update(
+            stage="queued",
+            celery_task_id=str(async_res.id),
+            updated_at=timezone.now(),
+        )
+        RestaurantJob.objects.filter(id=job_record_id).exclude(stage="pending").update(
             celery_task_id=str(async_res.id),
             updated_at=timezone.now(),
         )

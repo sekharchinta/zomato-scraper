@@ -100,7 +100,7 @@ class BoundedFairFeederQueueTests(TestCase):
         self.assertEqual(res1["fed_jobs"], 40)
         self.assertEqual(self.queue.count, 40)
         self.assertEqual(
-            RestaurantJob.objects.filter(batch=self.batch_a, stage="pending").exclude(celery_task_id="").count(),
+            RestaurantJob.objects.filter(batch=self.batch_a, stage="queued").exclude(celery_task_id="").count(),
             40,
         )
         self.assertEqual(

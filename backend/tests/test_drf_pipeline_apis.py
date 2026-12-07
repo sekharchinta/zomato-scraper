@@ -320,8 +320,8 @@ class TestModularDRFPipelineAPIs(TransactionTestCase):
         self.assertTrue(job_rev.secondary_attempt_done)
         self.assertEqual(job_det.retries_count, 0)
         self.assertEqual(job_rev.retries_count, 0)
-        self.assertEqual(job_det.stage, "pending")
-        self.assertEqual(job_rev.stage, "pending")
+        self.assertEqual(job_det.stage, "queued")
+        self.assertEqual(job_rev.stage, "queued")
 
         q_root = FairQueue.resolve_queue("zomato", connection=self.conn, broker_connection=self.broker_conn)
         enqueued_msgs = [

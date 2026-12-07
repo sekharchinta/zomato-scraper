@@ -20,6 +20,10 @@ class TestRedisTimeseriesMetricsEndpoint(TestCase):
         )
 
     def test_returns_aggregate_batch_job_totals_and_postgres_sections(self):
+        baseline_resp = self.client.get(self.URL, HTTP_X_INTERNAL_METRICS_SECRET="test-monitoring-secret")
+        self.assertEqual(baseline_resp.status_code, 200)
+        baseline = baseline_resp.json()
+
         active_batch = ScrapeBatch.objects.create(
             city="Bengaluru",
             location="Koramangala",
@@ -40,23 +44,49 @@ class TestRedisTimeseriesMetricsEndpoint(TestCase):
             scraped_reviews=20,
         )
 
+        # Unpushed DB backlog (celery_task_id="") should not be counted in pushed-queue metrics.
+        RestaurantJob.objects.create(
+            batch=active_batch,
+            page_url="https://example.com/r0",
+            stage="pending",
+            celery_task_id="",
+            retries_count=0,
+        )
+        # Pushed to queue (waiting / active, completed, failed)
         RestaurantJob.objects.create(
             batch=active_batch,
             page_url="https://example.com/r1",
-            stage="pending",
+            stage="queued",
+            celery_task_id="pushed-task-1",
             retries_count=1,
+        )
+        RestaurantJob.objects.create(
+            batch=active_batch,
+            page_url="https://example.com/r1b",
+            stage="processing_details",
+            celery_task_id="pushed-task-1b",
+            retries_count=0,
         )
         RestaurantJob.objects.create(
             batch=active_batch,
             page_url="https://example.com/r2",
             stage="completed",
+            celery_task_id="pushed-task-2",
             retries_count=0,
         )
         RestaurantJob.objects.create(
             batch=done_batch,
             page_url="https://example.com/r3",
             stage="failed_all_retries",
+            celery_task_id="pushed-task-3",
             retries_count=3,
+        )
+        RestaurantJob.objects.create(
+            batch=active_batch,
+            page_url="https://example.com/r4",
+            stage="details_failed",
+            celery_task_id="pushed-task-4",
+            retries_count=1,
         )
         RestaurantRecord.objects.create(
             requestid=done_batch,
@@ -68,26 +98,34 @@ class TestRedisTimeseriesMetricsEndpoint(TestCase):
         self.assertEqual(resp.status_code, 200)
         payload = resp.json()
 
-        self.assertEqual(payload["queued"], 1)
-        self.assertEqual(payload["completed"], 1)
-        self.assertEqual(payload["failed"], 1)
+        self.assertEqual(payload["queued"] - baseline["queued"], 2)
+        self.assertEqual(payload["completed"] - baseline["completed"], 1)
+        self.assertEqual(payload["failed"] - baseline["failed"], 2)
 
-        self.assertEqual(payload["batches_by_status"]["in_progress"], 1)
-        self.assertEqual(payload["batches_by_status"]["completed"], 1)
-        self.assertEqual(payload["batches_by_status"]["queued"], 0)
+        self.assertEqual(payload["batches_by_status"]["in_progress"] - baseline["batches_by_status"]["in_progress"], 1)
+        self.assertEqual(payload["batches_by_status"]["completed"] - baseline["batches_by_status"]["completed"], 1)
+        self.assertEqual(payload["batches_by_status"]["queued"] - baseline["batches_by_status"]["queued"], 0)
 
-        self.assertEqual(payload["jobs_by_stage"]["pending"], 1)
-        self.assertEqual(payload["jobs_by_stage"]["completed"], 1)
-        self.assertEqual(payload["jobs_by_stage"]["failed_all_retries"], 1)
-        self.assertEqual(payload["jobs_by_stage"]["processing_details"], 0)
+        self.assertEqual(payload["jobs_by_stage"]["pending"] - baseline["jobs_by_stage"]["pending"], 1)
+        self.assertEqual(payload["jobs_by_stage"]["queued"] - baseline["jobs_by_stage"]["queued"], 1)
+        self.assertEqual(payload["jobs_by_stage"]["completed"] - baseline["jobs_by_stage"]["completed"], 1)
+        self.assertEqual(
+            payload["jobs_by_stage"]["failed_all_retries"] - baseline["jobs_by_stage"]["failed_all_retries"],
+            1,
+        )
+        self.assertEqual(
+            payload["jobs_by_stage"]["processing_details"] - baseline["jobs_by_stage"]["processing_details"],
+            1,
+        )
 
         totals = payload["totals"]
-        self.assertEqual(totals["batches"], 2)
-        self.assertEqual(totals["restaurants_discovered"], 15)
-        self.assertEqual(totals["restaurants_stored"], 1)
-        self.assertEqual(totals["details_scraped"], 9)
-        self.assertEqual(totals["reviews_scraped"], 32)
-        self.assertEqual(totals["job_retries"], 4)
+        b_totals = baseline["totals"]
+        self.assertEqual(totals["batches"] - b_totals["batches"], 2)
+        self.assertEqual(totals["restaurants_discovered"] - b_totals["restaurants_discovered"], 15)
+        self.assertEqual(totals["restaurants_stored"] - b_totals["restaurants_stored"], 1)
+        self.assertEqual(totals["details_scraped"] - b_totals["details_scraped"], 9)
+        self.assertEqual(totals["reviews_scraped"] - b_totals["reviews_scraped"], 32)
+        self.assertEqual(totals["job_retries"] - b_totals["job_retries"], 5)
         self.assertGreaterEqual(totals["oldest_active_batch_age_seconds"], 800)
 
         pg = payload["postgres"]

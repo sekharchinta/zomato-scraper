@@ -141,7 +141,7 @@ class FailedJobsHandler:
 
         qs = (
             RestaurantJob.objects.filter(
-                stage__in=["pending", "processing_details", "processing_reviews"],
+                stage__in=["pending", "queued", "processing_details", "processing_reviews"],
                 celery_task_id__gt="",
             )
             .exclude(batch__status="terminated")
@@ -348,7 +348,12 @@ class FailedJobsHandler:
                     )
                     raise
 
-                RestaurantJob.objects.filter(id=job_record.id).update(
+                RestaurantJob.objects.filter(id=job_record.id, stage="pending").update(
+                    stage="queued",
+                    celery_task_id=str(async_res.id),
+                    updated_at=timezone.now(),
+                )
+                RestaurantJob.objects.filter(id=job_record.id).exclude(stage="pending").update(
                     celery_task_id=str(async_res.id),
                     updated_at=timezone.now(),
                 )
@@ -390,7 +395,7 @@ class FailedJobsHandler:
 
         pending_count = RestaurantJob.objects.filter(
             batch=batch,
-            stage__in=["pending", "in_progress", "processing_details", "processing_reviews", "details_done"],
+            stage__in=["pending", "queued", "in_progress", "processing_details", "processing_reviews", "details_done"],
         ).count()
         if pending_count > 0:
             return {"status": "in_progress", "pending_jobs": pending_count, "requeued_count": 0}

@@ -259,7 +259,7 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
 
         job_rec_a.refresh_from_db()
         job_rec_b.refresh_from_db()
-        self.assertEqual(job_rec_a.stage, "pending")
+        self.assertEqual(job_rec_a.stage, "queued")
         self.assertEqual(job_rec_a.retries_count, 0)
         self.assertTrue(job_rec_a.secondary_attempt_done)
         self.assertEqual(job_rec_b.stage, "details_failed")
@@ -319,14 +319,14 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
         self.assertEqual(batch.failed_jobs, 0)
         self.assertNotEqual(batch.status, "completed")
 
-        # Beat recovery pops zomato_failed -> sets secondary_attempt_done=True, retries_count=0, stage='pending'
+        # Beat recovery pops zomato_failed -> sets secondary_attempt_done=True, retries_count=0, stage='queued'
         rec_res = recover_failed_restaurant_jobs.apply().get()
         self.assertEqual(rec_res["requeued_count"], 1)
         self.assertEqual(int(self.broker_conn.llen("zomato_failed")), 0)
         job.refresh_from_db()
         self.assertTrue(job.secondary_attempt_done)
         self.assertEqual(job.retries_count, 0)
-        self.assertEqual(job.stage, "pending")
+        self.assertEqual(job.stage, "queued")
 
         # Phase 2: resumes by status ('details_failed'), fails 3 retries -> permanent failed_all_retries + fallback
         observed_countdowns.clear()
@@ -395,7 +395,7 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
         recovery_res = recover_failed_restaurant_jobs.apply().get()
         self.assertEqual(recovery_res["requeued_count"], 1)
         failed_job.refresh_from_db()
-        self.assertEqual(failed_job.stage, "pending")
+        self.assertEqual(failed_job.stage, "queued")
         self.assertEqual(failed_job.retries_count, 0)
         self.assertTrue(failed_job.secondary_attempt_done)
 
@@ -751,9 +751,66 @@ class TestIsolatedPerUserPipeline(TransactionTestCase):
             0,
         )
         self.assertGreaterEqual(
-            RestaurantJob.objects.filter(batch=batch, stage="pending").exclude(celery_task_id="").count(),
+            RestaurantJob.objects.filter(batch=batch, stage="queued").exclude(celery_task_id="").count(),
             20,
         )
+        clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch.requestid)
+
+    def test_10b_orphaned_started_pending_jobs_released_when_not_active_on_workers(self):
+        """Stale `pending` rows stuck in Celery `STARTED` after worker loss are released when absent from active workers."""
+        from datetime import timedelta
+        from unittest.mock import MagicMock, patch
+        from django.utils import timezone as dj_timezone
+        from django_celery_beat.models import PeriodicTask
+
+        self.conn.delete("zomato:fair_feeder:max_jobs")
+        PeriodicTask.objects.all().delete()
+        batch = ScrapeBatch.objects.create(
+            user=self.user_a,
+            city="Hyderabad",
+            location="Madhapur",
+            status="processing_restaurants",
+            total_restaurants=2,
+        )
+        stale_ts = dj_timezone.now() - timedelta(minutes=10)
+        active_job = RestaurantJob.objects.create(
+            batch=batch,
+            name="Still Running",
+            page_url="/hyd/still-running/info",
+            stage="pending",
+            celery_task_id="live-started-id",
+        )
+        dead_job = RestaurantJob.objects.create(
+            batch=batch,
+            name="Dead Worker Task",
+            page_url="/hyd/dead-worker/info",
+            stage="pending",
+            celery_task_id="dead-started-id",
+        )
+        RestaurantJob.objects.filter(pk__in=[active_job.pk, dead_job.pk]).update(updated_at=stale_ts)
+
+        fake_result_live = MagicMock(state="STARTED")
+        fake_result_dead = MagicMock(state="STARTED")
+        fake_inspect = MagicMock()
+        fake_inspect.active.return_value = {"worker-restaurant-1@live": [{"id": "live-started-id"}]}
+
+        def _fake_async_result(tid, app=None):
+            return fake_result_live if tid == "live-started-id" else fake_result_dead
+
+        with patch("celery.result.AsyncResult", side_effect=_fake_async_result), patch(
+            "zomato_scraper.celery.app.control.inspect",
+            return_value=fake_inspect,
+        ):
+            res = run_fair_feeder.apply().get()
+
+        self.assertEqual(res["feeder"]["status"], "fed")
+        self.assertEqual(res["feeder"]["fed_jobs"], 1)
+        active_job.refresh_from_db()
+        dead_job.refresh_from_db()
+        self.assertEqual(active_job.celery_task_id, "live-started-id")
+        self.assertEqual(dead_job.stage, "queued")
+        self.assertNotEqual(dead_job.celery_task_id, "dead-started-id")
+        self.assertNotEqual(dead_job.celery_task_id, "")
         clear_batch_from_zomato_queue(connection=self.broker_conn, batch_id=batch.requestid)
 
     def test_11_internal_worker_endpoints_auth_and_execution(self):

@@ -407,7 +407,7 @@ class TestRetryAndFailedJobsRecovery(TestCase):
         job_rec.refresh_from_db()
         self.assertTrue(job_rec.secondary_attempt_done)
         self.assertEqual(job_rec.retries_count, 0)
-        self.assertEqual(job_rec.stage, "pending")
+        self.assertEqual(job_rec.stage, "queued")
         self.assertTrue(job_rec.celery_task_id)
 
         # Stage 2: Job reaches max 3 retries and fails again -> fallback persisted into PostgreSQL

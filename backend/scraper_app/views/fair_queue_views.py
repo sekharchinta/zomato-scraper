@@ -286,14 +286,14 @@ def _release_orphaned_pending_jobs(
     root_name: str,
     grace_seconds: int = 180,
 ) -> int:
-    """Clears stale `celery_task_id` on orphaned pending rows missing from Redis `'zomato'`."""
+    """Clears stale `celery_task_id` on orphaned queued/pending rows missing from Redis `'zomato'`."""
     from scraper_app.models import RestaurantJob
 
     cutoff = timezone.now() - timezone.timedelta(seconds=max(1, int(grace_seconds)))
     stale_candidates = list(
         RestaurantJob.objects.filter(
             batch__status="processing_restaurants",
-            stage="pending",
+            stage__in=["pending", "queued"],
             celery_task_id__gt="",
             updated_at__lt=cutoff,
         ).only("id", "celery_task_id", "updated_at")
@@ -317,6 +317,29 @@ def _release_orphaned_pending_jobs(
         AsyncResult = None
         celery_app = None
 
+    active_task_ids: Optional[Set[str]] = None
+    inspect_checked = False
+
+    def _get_active_task_ids() -> Optional[Set[str]]:
+        nonlocal active_task_ids, inspect_checked
+        if inspect_checked:
+            return active_task_ids
+        inspect_checked = True
+        if celery_app is None:
+            return None
+        try:
+            active_map = celery_app.control.inspect(timeout=2.0).active()
+            if isinstance(active_map, dict) and active_map:
+                active_task_ids = {
+                    str(task.get("id"))
+                    for tasks in active_map.values()
+                    for task in (tasks or [])
+                    if isinstance(task, dict) and task.get("id")
+                }
+        except Exception:
+            active_task_ids = None
+        return active_task_ids
+
     released_pairs: List[Tuple[int, str]] = []
     for job in stale_candidates:
         tid = str(job.celery_task_id or "").strip()
@@ -327,8 +350,14 @@ def _release_orphaned_pending_jobs(
             continue
         if AsyncResult is not None and celery_app is not None:
             try:
-                if AsyncResult(lookup_tid, app=celery_app).state in ("STARTED", "RETRY"):
+                res = AsyncResult(lookup_tid, app=celery_app)
+                if res.state == "RETRY":
                     continue
+                if res.state == "STARTED":
+                    live_ids = _get_active_task_ids()
+                    # Skip if inspect could not verify live workers or if a live worker is still running it.
+                    if live_ids is None or lookup_tid in live_ids:
+                        continue
             except Exception:
                 # Skip uncertain result-backend lookups so active workers are never released prematurely
                 continue
@@ -343,10 +372,11 @@ def _release_orphaned_pending_jobs(
         updated += int(
             RestaurantJob.objects.filter(
                 id=job_id,
-                stage="pending",
+                stage__in=["pending", "queued"],
                 celery_task_id=old_tid,
                 updated_at__lt=cutoff,
             ).update(
+                stage="pending",
                 celery_task_id="",
                 updated_at=now_ts,
             )
@@ -442,7 +472,7 @@ def feed_zomato_queue(
                 in_flight = (
                     RestaurantJob.objects.filter(owner_q, batch__status="processing_restaurants")
                     .filter(
-                        models.Q(stage__in=["processing_details", "details_done", "processing_reviews"])
+                        models.Q(stage__in=["queued", "processing_details", "details_done", "processing_reviews"])
                         | models.Q(stage="pending", celery_task_id__gt="")
                     )
                     .count()
@@ -537,6 +567,7 @@ def feed_zomato_queue(
                         rejected_claims.append((unpub_job.id, unpub_claim))
                     raise
                 promoted_id = str(getattr(async_res, "id", None) or task_uuid)
+                job_record.stage = "queued"
                 job_record.celery_task_id = promoted_id
                 job_record.updated_at = now_ts
                 dispatched_entries.append((job_record, claim_token, promoted_id))
@@ -545,7 +576,9 @@ def feed_zomato_queue(
                 RestaurantJob.objects.filter(
                     id=job_record.id,
                     celery_task_id=claim_token,
+                    stage="pending",
                 ).update(
+                    stage="queued",
                     celery_task_id=promoted_id,
                     updated_at=now_ts,
                 )
@@ -553,8 +586,9 @@ def feed_zomato_queue(
                 RestaurantJob.objects.filter(
                     id=failed_job_id,
                     celery_task_id=failed_claim_token,
-                    stage="pending",
+                    stage__in=["pending", "queued"],
                 ).update(
+                    stage="pending",
                     celery_task_id="",
                     updated_at=now_ts,
                 )
@@ -702,7 +736,7 @@ class FairQueueOverviewAPIView(APIView):
 
         pending_backlog = job_scope.filter(stage="pending", celery_task_id="").count()
         in_flight_jobs = job_scope.filter(
-            models.Q(stage__in=["processing_details", "details_done", "processing_reviews"])
+            models.Q(stage__in=["queued", "processing_details", "details_done", "processing_reviews"])
             | models.Q(stage="pending", celery_task_id__gt="")
         ).count()
         failed_jobs_count = (

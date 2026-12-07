@@ -253,6 +253,7 @@ class RestaurantJob(models.Model):
     """
     STAGE_CHOICES = [
         ("pending", "Pending"),
+        ("queued", "Queued in Celery"),
         ("processing_details", "Processing Restaurant Details"),
         ("details_failed", "Details Failed"),
         ("details_done", "Details Extracted"),

@@ -91,6 +91,7 @@ class WorkerManager:
         job_qs = RestaurantJob.objects.all() if staff else RestaurantJob.objects.filter(batch__user=user)
         stage_counts = {
             "pending": job_qs.filter(stage="pending").count(),
+            "queued": job_qs.filter(stage="queued").count(),
             "processing_details": job_qs.filter(stage="processing_details").count(),
             "details_done": job_qs.filter(stage="details_done").count(),
             "processing_reviews": job_qs.filter(stage="processing_reviews").count(),

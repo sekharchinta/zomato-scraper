@@ -62,6 +62,22 @@ def redis_timeseries_metrics(request):
         for stage, _label in RestaurantJob.STAGE_CHOICES
     }
 
+    pushed_rows = (
+        RestaurantJob.objects.filter(celery_task_id__gt="")
+        .values("stage")
+        .annotate(total=Count("id"))
+    )
+    pushed_counts = {row["stage"]: int(row["total"]) for row in pushed_rows}
+    pushed_queued = sum(
+        pushed_counts.get(stage, 0)
+        for stage in ("pending", "queued", "processing_details", "details_done", "processing_reviews")
+    )
+    pushed_completed = pushed_counts.get("completed", 0)
+    pushed_failed = sum(
+        pushed_counts.get(stage, 0)
+        for stage in ("details_failed", "reviews_failed", "failed_all_retries")
+    )
+
     batch_rows = ScrapeBatch.objects.values("status").annotate(total=Count("requestid"))
     raw_batch_counts = {row["status"]: int(row["total"]) for row in batch_rows}
     batches_by_status = {
@@ -90,9 +106,9 @@ def redis_timeseries_metrics(request):
 
     return JsonResponse(
         {
-            "queued": jobs_by_stage.get("pending", 0),
-            "completed": jobs_by_stage.get("completed", 0),
-            "failed": jobs_by_stage.get("failed_all_retries", 0),
+            "queued": pushed_queued,
+            "completed": pushed_completed,
+            "failed": pushed_failed,
             "batches_by_status": batches_by_status,
             "jobs_by_stage": jobs_by_stage,
             "totals": {

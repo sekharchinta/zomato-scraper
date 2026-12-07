@@ -111,7 +111,7 @@
             "uid": "eg68ent00tblsb"
           },
           "keyName": "zomato:jobs:queued",
-          "legend": "Queued Jobs",
+          "legend": "Pushed to Queue",
           "query": "",
           "refId": "B",
           "type": "timeSeries"
@@ -122,8 +122,8 @@
             "type": "redis-datasource",
             "uid": "eg68ent00tblsb"
           },
-          "keyName": "zomato:jobs:completed",
-          "legend": "Completed Jobs",
+          "keyName": "zomato:jobs:completed:interval",
+          "legend": "Completed (Interval)",
           "query": "",
           "refId": "A",
           "type": "timeSeries"
@@ -135,13 +135,13 @@
             "uid": "eg68ent00tblsb"
           },
           "keyName": "zomato:jobs:failed",
-          "legend": "Failed Jobs",
+          "legend": "Failed (Pushed Queue)",
           "query": "",
           "refId": "C",
           "type": "timeSeries"
         }
       ],
-      "title": "Zomato Job Status (Queued/Success/Failed)",
+      "title": "Zomato Pushed Queue Status (In-Queue/Completed/Failed)",
       "type": "timeseries"
     },
     {
@@ -199,7 +199,7 @@
             "uid": "eg68ent00tblsb"
           },
           "keyName": "zomato:jobs:queued",
-          "legend": "Queued",
+          "legend": "Pushed Queue",
           "query": "",
           "refId": "A",
           "type": "timeSeries"
@@ -210,8 +210,8 @@
             "type": "redis-datasource",
             "uid": "eg68ent00tblsb"
           },
-          "keyName": "zomato:jobs:completed",
-          "legend": "Completed",
+          "keyName": "zomato:jobs:completed:interval",
+          "legend": "Completed (Interval)",
           "query": "",
           "refId": "B",
           "type": "timeSeries"
@@ -229,7 +229,7 @@
           "type": "timeSeries"
         }
       ],
-      "title": "Zomato Jobs Count",
+      "title": "Zomato Pushed Queue Jobs Count",
       "type": "gauge"
     }
   ],

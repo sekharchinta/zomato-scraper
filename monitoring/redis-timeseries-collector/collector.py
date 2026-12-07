@@ -30,6 +30,7 @@ BATCH_STATUSES = (
 
 JOB_STAGES = (
     "pending",
+    "queued",
     "processing_details",
     "details_failed",
     "details_done",
@@ -107,6 +108,7 @@ class CollectorState:
     prev_runtime_buckets: Dict[float, float] = field(default_factory=dict)
     prev_runtime_sum: Optional[float] = None
     prev_runtime_count: Optional[float] = None
+    prev_django_completed: Optional[float] = None
     docker_warned: bool = False
 
 
@@ -249,7 +251,7 @@ def sanitize_slug(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_]+", "_", name.strip("/")).strip("_").lower() or "unknown"
 
 
-def collect_django_samples(cfg: CollectorConfig) -> List[Sample]:
+def collect_django_samples(cfg: CollectorConfig, state: Optional[CollectorState] = None) -> List[Sample]:
     """Collect job, batch, aggregate totals, and PostgreSQL metrics from Django."""
     if not cfg.django_metrics_secret:
         raise RuntimeError("DJANGO_METRICS_SECRET is not configured")
@@ -279,6 +281,25 @@ def collect_django_samples(cfg: CollectorConfig) -> List[Sample]:
                 labels={"metric": "restaurant_jobs", "status": status, "source": "django_postgres"},
             )
         )
+
+    completed_raw = payload.get("completed", 0)
+    completed_total = float(completed_raw if isinstance(completed_raw, (int, float)) else 0)
+    if state is None or state.prev_django_completed is None:
+        completed_interval = 0.0
+    elif completed_total >= state.prev_django_completed:
+        completed_interval = max(0.0, completed_total - state.prev_django_completed)
+    else:
+        completed_interval = max(0.0, completed_total)
+    if state is not None:
+        state.prev_django_completed = completed_total
+
+    samples.append(
+        Sample(
+            key="zomato:jobs:completed:interval",
+            value=completed_interval,
+            labels={"metric": "restaurant_jobs_interval", "status": "completed", "source": "django_postgres"},
+        )
+    )
 
     batches_by_status = payload.get("batches_by_status") or {}
     for status in BATCH_STATUSES:
@@ -727,7 +748,7 @@ def collect_all_samples(
     samples: List[Sample] = []
 
     for label, fn in (
-        ("django", lambda: collect_django_samples(cfg)),
+        ("django", lambda: collect_django_samples(cfg, state)),
         ("flower", lambda: collect_flower_samples(cfg, state, mono)),
         ("app_redis", lambda: collect_app_redis_samples(cfg)),
         ("metrics_redis", lambda: collect_metrics_redis_samples(ts_client)),

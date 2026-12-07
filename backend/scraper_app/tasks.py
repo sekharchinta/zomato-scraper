@@ -121,7 +121,7 @@ def run_process_restaurant_logic(
             task_id
             and job_record.celery_task_id
             and job_record.celery_task_id not in (task_id, f"claiming:{task_id}")
-            and job_record.stage != "pending"
+            and job_record.stage not in ("pending", "queued")
         ):
             return {"status": "superseded", "batch_id": batch_id, "job_id": job_record.id}
 
@@ -132,7 +132,7 @@ def run_process_restaurant_logic(
                     models.Q(celery_task_id=task_id)
                     | models.Q(celery_task_id=f"claiming:{task_id}")
                     | models.Q(celery_task_id="")
-                    | models.Q(stage="pending")
+                    | models.Q(stage__in=("pending", "queued"))
                 )
                 .exclude(stage__in=("completed", "failed_all_retries", "terminated"))
                 .update(celery_task_id=task_id, updated_at=timezone.now())
@@ -158,6 +158,7 @@ def run_process_restaurant_logic(
         if job_record.stage in ("details_done", "processing_reviews", "reviews_failed") and effective_resume_stage in (
             None,
             "pending",
+            "queued",
             "details_failed",
         ):
             effective_resume_stage = job_record.stage
@@ -290,6 +291,7 @@ def run_fair_feeder_logic(jobs_limit: Optional[int] = None) -> Dict[str, Any]:
             batch=batch,
             stage__in=[
                 "pending",
+                "queued",
                 "processing_details",
                 "details_done",
                 "processing_reviews",

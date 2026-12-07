@@ -427,7 +427,7 @@ class RestaurantPipelineOrchestrator(BaseTask):
             celery_task_id
             and job_record.celery_task_id
             and job_record.celery_task_id not in (celery_task_id, f"claiming:{celery_task_id}")
-            and job_record.stage != "pending"
+            and job_record.stage not in ("pending", "queued")
         ):
             return {
                 "status": (
@@ -452,7 +452,7 @@ class RestaurantPipelineOrchestrator(BaseTask):
                     models.Q(celery_task_id=celery_task_id)
                     | models.Q(celery_task_id=f"claiming:{celery_task_id}")
                     | models.Q(celery_task_id="")
-                    | models.Q(stage="pending")
+                    | models.Q(stage__in=("pending", "queued"))
                 )
             if entry_qs.update(**entry_updates) == 0:
                 job_record.refresh_from_db()

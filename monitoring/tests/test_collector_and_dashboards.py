@@ -133,6 +133,26 @@ class TestCollectorParsingAndCalculations(unittest.TestCase):
         self.assertEqual(by_key["zomato:jobs:stage:pending"], 10.0)
         self.assertEqual(by_key["zomato:overview:oldest_active_batch_age_seconds"], 42.5)
         self.assertEqual(by_key["zomato:infra:postgres:connections_total"], 8.0)
+        self.assertEqual(by_key["zomato:jobs:completed:interval"], 0.0)
+
+    def test_collect_django_samples_tracks_interval_completed_delta(self):
+        cfg = collector.CollectorConfig(django_metrics_secret="secret")
+        state = collector.CollectorState()
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("collector.requests.get", return_value=mock_resp):
+            mock_resp.json.return_value = {"queued": 10, "completed": 100, "failed": 0}
+            first = {s.key: s.value for s in collector.collect_django_samples(cfg, state)}
+            self.assertEqual(first["zomato:jobs:completed:interval"], 0.0)
+
+            mock_resp.json.return_value = {"queued": 6, "completed": 106, "failed": 0}
+            second = {s.key: s.value for s in collector.collect_django_samples(cfg, state)}
+            self.assertEqual(second["zomato:jobs:completed:interval"], 6.0)
+
+            mock_resp.json.return_value = {"queued": 6, "completed": 106, "failed": 0}
+            third = {s.key: s.value for s in collector.collect_django_samples(cfg, state)}
+            self.assertEqual(third["zomato:jobs:completed:interval"], 0.0)
 
 
 class TestGrafanaDashboardsUseRedisTimeSeriesOnly(unittest.TestCase):
