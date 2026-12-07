@@ -1,154 +1,160 @@
 {
-  "id": null,
-  "uid": "4ef26941-2141-47dd-bf74-f641b66c2375",
-  "title": "Zomato - Job Monitoring",
-  "tags": [
-    "zomato",
-    "monitoring",
-    "redis-timeseries"
-  ],
-  "timezone": "browser",
-  "schemaVersion": 41,
-  "version": 1,
-  "refresh": "5s",
-  "editable": true,
-  "time": {
-    "from": "now-15m",
-    "to": "now"
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
   },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "id": null,
+  "links": [],
   "panels": [
     {
-      "id": 1,
-      "title": "Zomato Job Status (Queued/Success/Failed)",
-      "type": "timeseries",
-      "gridPos": {
-        "x": 0,
-        "y": 0,
-        "w": 16,
-        "h": 11
-      },
       "datasource": {
         "type": "redis-datasource",
         "uid": "eg68ent00tblsb"
       },
-      "targets": [
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "redis-datasource",
-            "uid": "eg68ent00tblsb"
-          },
-          "command": "ts.range",
-          "keyName": "zomato:jobs:queued",
-          "legend": "Queued Jobs",
-          "query": "",
-          "type": "timeSeries"
-        },
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "redis-datasource",
-            "uid": "eg68ent00tblsb"
-          },
-          "command": "ts.range",
-          "keyName": "zomato:jobs:completed",
-          "legend": "Completed Jobs",
-          "query": "",
-          "type": "timeSeries"
-        },
-        {
-          "refId": "C",
-          "datasource": {
-            "type": "redis-datasource",
-            "uid": "eg68ent00tblsb"
-          },
-          "command": "ts.range",
-          "keyName": "zomato:jobs:failed",
-          "legend": "Failed Jobs",
-          "query": "",
-          "type": "timeSeries"
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
           "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
             "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
             "lineInterpolation": "smooth",
             "lineWidth": 2,
-            "fillOpacity": 10,
-            "showPoints": "never"
-          }
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": 0
+              },
+              {
+                "color": "red",
+                "value": 80
+              }
+            ]
+          },
+          "unit": "short"
         },
         "overrides": []
       },
+      "gridPos": {
+        "h": 11,
+        "w": 16,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
       "options": {
         "legend": {
+          "calcs": [],
           "displayMode": "list",
           "placement": "bottom",
           "showLegend": true
         },
         "tooltip": {
+          "hideZeros": false,
           "mode": "multi",
           "sort": "none"
         }
-      }
+      },
+      "pluginVersion": "12.1.0",
+      "targets": [
+        {
+          "command": "ts.range",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "keyName": "zomato:jobs:queued",
+          "legend": "Queued Jobs",
+          "query": "",
+          "refId": "B",
+          "type": "timeSeries"
+        },
+        {
+          "command": "ts.range",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "keyName": "zomato:jobs:completed",
+          "legend": "Completed Jobs",
+          "query": "",
+          "refId": "A",
+          "type": "timeSeries"
+        },
+        {
+          "command": "ts.range",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "keyName": "zomato:jobs:failed",
+          "legend": "Failed Jobs",
+          "query": "",
+          "refId": "C",
+          "type": "timeSeries"
+        }
+      ],
+      "title": "Zomato Job Status (Queued/Success/Failed)",
+      "type": "timeseries"
     },
     {
-      "id": 2,
-      "title": "Zomato Jobs Count",
-      "type": "gauge",
-      "gridPos": {
-        "x": 16,
-        "y": 0,
-        "w": 8,
-        "h": 11
-      },
       "datasource": {
         "type": "redis-datasource",
         "uid": "eg68ent00tblsb"
       },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "redis-datasource",
-            "uid": "eg68ent00tblsb"
-          },
-          "command": "ts.range",
-          "keyName": "zomato:jobs:queued",
-          "legend": "Queued",
-          "query": "",
-          "type": "timeSeries"
-        },
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "redis-datasource",
-            "uid": "eg68ent00tblsb"
-          },
-          "command": "ts.range",
-          "keyName": "zomato:jobs:completed",
-          "legend": "Completed",
-          "query": "",
-          "type": "timeSeries"
-        },
-        {
-          "refId": "C",
-          "datasource": {
-            "type": "redis-datasource",
-            "uid": "eg68ent00tblsb"
-          },
-          "command": "ts.range",
-          "keyName": "zomato:jobs:failed",
-          "legend": "Failed",
-          "query": "",
-          "type": "timeSeries"
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "color": {
+            "mode": "continuous-RdYlGr"
+          },
+          "mappings": [],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -157,11 +163,22 @@
                 "value": 0
               }
             ]
-          }
+          },
+          "unit": "short"
         },
         "overrides": []
       },
+      "gridPos": {
+        "h": 11,
+        "w": 8,
+        "x": 16,
+        "y": 0
+      },
+      "id": 2,
       "options": {
+        "minVizHeight": 75,
+        "minVizWidth": 75,
+        "orientation": "auto",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -170,8 +187,70 @@
           "values": false
         },
         "showThresholdLabels": false,
-        "showThresholdMarkers": false
-      }
+        "showThresholdMarkers": false,
+        "sizing": "auto"
+      },
+      "pluginVersion": "12.1.0",
+      "targets": [
+        {
+          "command": "ts.range",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "keyName": "zomato:jobs:queued",
+          "legend": "Queued",
+          "query": "",
+          "refId": "A",
+          "type": "timeSeries"
+        },
+        {
+          "command": "ts.range",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "keyName": "zomato:jobs:completed",
+          "legend": "Completed",
+          "query": "",
+          "refId": "B",
+          "type": "timeSeries"
+        },
+        {
+          "command": "ts.range",
+          "datasource": {
+            "type": "redis-datasource",
+            "uid": "eg68ent00tblsb"
+          },
+          "keyName": "zomato:jobs:failed",
+          "legend": "Failed",
+          "query": "",
+          "refId": "C",
+          "type": "timeSeries"
+        }
+      ],
+      "title": "Zomato Jobs Count",
+      "type": "gauge"
     }
-  ]
+  ],
+  "preload": false,
+  "refresh": "5s",
+  "schemaVersion": 41,
+  "tags": [
+    "zomato",
+    "monitoring",
+    "redis-timeseries"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Zomato - Job Monitoring",
+  "uid": "4ef26941-2141-47dd-bf74-f641b66c2375",
+  "version": 20
 }
